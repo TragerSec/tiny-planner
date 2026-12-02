@@ -31,6 +31,7 @@ export function boardItems(tasks: readonly Task[], today: string, scope: BoardSc
     const end = active ? item.end : date;
     if (
       scope === 'all' ||
+      (!date && item.status === 'backlog') ||
       (scope === 'undated'
         ? !task.scheduled && !task.workDates?.length && !task.due
         : !!date && ((date <= to && end >= from) || (active && end < from)))

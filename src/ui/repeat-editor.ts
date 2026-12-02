@@ -78,7 +78,6 @@ export function repeatEditor(parent: HTMLElement, rule: string, w: Words, change
   frequency.dataset.field = 'repeatFrequency';
   const weekdays = el(box, 'fieldset', 'tp-repeat-days');
   el(weekdays, 'legend', '', w.repeatDays);
-  const daysState = input(box, 'hidden', JSON.stringify(initial.days));
   const checks = DAYS.map((code, index) => {
     const label = el(weekdays, 'label');
     const check = input(label, 'checkbox');
@@ -94,9 +93,6 @@ export function repeatEditor(parent: HTMLElement, rule: string, w: Words, change
   count.step = '1';
   const update = () => {
     weekdays.hidden = frequency.value !== 'WEEKLY';
-    daysState.value = JSON.stringify(
-      checks.filter((check) => check.checked).map((check) => check.value),
-    );
     changed();
   };
   box.addEventListener('change', update);
@@ -106,22 +102,6 @@ export function repeatEditor(parent: HTMLElement, rule: string, w: Words, change
   weekdays.hidden = frequency.value !== 'WEEKLY';
   return {
     box,
-    controls: {
-      repeatInterval: interval,
-      repeatFrequency: frequency,
-      repeatCount: count,
-      repeatDays: daysState,
-    },
-    refresh: () => {
-      let days: unknown;
-      try {
-        days = JSON.parse(daysState.value);
-      } catch {
-        days = [];
-      }
-      for (const check of checks) check.checked = Array.isArray(days) && days.includes(check.value);
-      weekdays.hidden = frequency.value !== 'WEEKLY';
-    },
     value: () =>
       scheduleRule(
         {

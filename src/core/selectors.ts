@@ -1,4 +1,4 @@
-import { Occurrence, Task, TERMINAL, isActive } from './model';
+import { Occurrence, Status, Task, TERMINAL, isActive } from './model';
 import { utc, dateKey } from './dates';
 import { queryRule, repeatDates, recurrenceEnd } from './recurrence';
 export function expand(task: Task, from: string, to: string): Occurrence[] {
@@ -60,6 +60,9 @@ export function isOverdue(item: Occurrence, today: string): boolean {
 }
 const priorityRank = (priority: Task['priority']): number =>
   priority === 'high' ? 2 : priority === 'low' ? 0 : 1;
+export function inProgressFirst(a: Status, b: Status): number {
+  return Number(b === 'in-progress') - Number(a === 'in-progress');
+}
 function compareItems(a: Occurrence, b: Occurrence, withinDay = false): number {
   return (
     (withinDay ? 0 : a.date.localeCompare(b.date)) ||
@@ -76,12 +79,16 @@ export function todayItems(
   tasks: Task[],
   today: string,
   limits?: { overdue: number; today: number },
+  prioritizeInProgress = false,
 ): { overdue: Occurrence[]; today: Occurrence[]; counts: { overdue: number; today: number } } {
   const result = {
     overdue: [] as Occurrence[],
     today: [] as Occurrence[],
     counts: { overdue: 0, today: 0 },
   };
+  const compare = (a: Occurrence, b: Occurrence, group: 'overdue' | 'today') =>
+    (prioritizeInProgress ? inProgressFirst(a.status, b.status) : 0) ||
+    compareItems(a, b, group === 'today');
   const add = (group: 'overdue' | 'today', item: Occurrence) => {
     result.counts[group]++;
     const items = result[group];
@@ -90,17 +97,13 @@ export function todayItems(
       return;
     }
     const limit = Math.max(0, limits[group]);
-    if (
-      !limit ||
-      (items.length >= limit &&
-        compareItems(item, items[items.length - 1]!, group === 'today') >= 0)
-    )
+    if (!limit || (items.length >= limit && compare(item, items[items.length - 1]!, group) >= 0))
       return;
     let low = 0,
       high = items.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if (compareItems(items[mid]!, item, group === 'today') <= 0) low = mid + 1;
+      if (compare(items[mid]!, item, group) <= 0) low = mid + 1;
       else high = mid;
     }
     items.splice(low, 0, item);
@@ -120,7 +123,7 @@ export function todayItems(
     );
   };
   for (const task of tasks) {
-    if (task.kind === 'subscription') continue;
+    if (task.kind === 'subscription' || task.kind === 'payment') continue;
     if (!task.recurrence) {
       const work = new Set([task.scheduled, ...(task.workDates || [])].filter(Boolean));
       const item = taskItem(task, today);
@@ -177,8 +180,8 @@ export function todayItems(
     }
   }
   return {
-    overdue: sortItems(result.overdue),
-    today: sortItems(result.today, true),
+    overdue: result.overdue.sort((a, b) => compare(a, b, 'overdue')),
+    today: result.today.sort((a, b) => compare(a, b, 'today')),
     counts: result.counts,
   };
 }

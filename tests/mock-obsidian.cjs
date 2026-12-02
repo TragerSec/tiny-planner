@@ -84,6 +84,10 @@ class Component {
   register(fn) {
     (this.cleanups ??= []).push(fn);
   }
+  registerDomEvent(target, type, handler) {
+    target.addEventListener(type, handler);
+    this.register(() => target.removeEventListener(type, handler));
+  }
   registerEvent(ref) {
     this.register(() => ref.owner?.offref(ref));
   }
@@ -156,9 +160,18 @@ class PluginSettingTab {
   update() {
     this.settingItems = this.getSettingDefinitions();
     this.containerEl.replaceChildren();
-    for (const definition of this.settingItems) {
-      const setting = new Setting(this.containerEl).setName(definition.name);
-      definition.render?.(setting);
+    for (const definition of this.getSettingDefinitions()) {
+      const group = document.createElement('section');
+      group.className = definition.cls || '';
+      this.containerEl.append(group);
+      const heading = document.createElement('h3');
+      heading.textContent = definition.heading;
+      group.append(heading);
+      for (const item of definition.items || []) {
+        const setting = new Setting(group).setName(item.name);
+        if (item.desc) setting.setDesc(item.desc);
+        item.render?.(setting);
+      }
     }
   }
 }
@@ -197,6 +210,7 @@ class Setting {
     const node = document.createElement('button');
     this.label.append(node);
     const control = {
+      buttonEl: node,
       setButtonText(value) {
         node.textContent = value;
         return control;
@@ -308,6 +322,7 @@ function makeDOM() {
   });
   global.window = dom.window;
   global.document = dom.window.document;
+  global.activeDocument = dom.window.document;
   global.HTMLElement = dom.window.HTMLElement;
   global.Node = dom.window.Node;
   dom.window.HTMLElement.prototype.setCssStyles = function (styles) {
@@ -357,6 +372,7 @@ module.exports = {
     }
   },
   setIcon,
+  setTooltip: (node, label) => node.setAttribute('data-mock-tooltip', label),
   parseYaml: YAML.parse,
   stringifyYaml: YAML.stringify,
   normalizePath: (p) =>

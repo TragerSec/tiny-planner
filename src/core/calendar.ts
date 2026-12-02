@@ -1,75 +1,48 @@
 import { expand } from './selectors';
-import { calendarPeriod, periodDates, monthGrid } from './dates';
-import { Occurrence, Task, isActive } from './model';
-export type CalendarView = 'day' | 'week' | 'month';
-export interface CalendarWeekLanes {
-  dates: readonly string[];
-  lanes: Map<string, number>;
-  count: number;
-}
-/** Greedy interval partitioning: reuse a lane only after its inclusive end.
- * Each week is packed independently; no dates outside the viewport are expanded. */
-export function calendarLanes(
-  tasks: readonly Task[],
-  dates: readonly string[],
-): CalendarWeekLanes[] {
-  const weeks: CalendarWeekLanes[] = [];
-  for (let offset = 0; offset < dates.length; offset += 7) {
-    const visible = dates.slice(offset, offset + 7);
-    const from = visible[0]!,
-      to = visible.at(-1)!;
-    const intervals = tasks
-      .filter(
-        (t) =>
-          !t.recurrence &&
-          t.kind !== 'subscription' &&
-          t.scheduled &&
-          t.due > t.scheduled &&
-          t.scheduled <= to &&
-          t.due >= from,
-      )
-      .map((t) => ({
-        path: t.path,
-        from: t.scheduled < from ? from : t.scheduled,
-        to: t.due > to ? to : t.due,
-      }))
-      .sort(
-        (a, b) =>
-          a.from.localeCompare(b.from) || a.to.localeCompare(b.to) || a.path.localeCompare(b.path),
-      );
-    const ends: string[] = [];
-    const lanes = new Map<string, number>();
-    let cursor = 0;
-    for (const date of visible) {
-      const free = ends
-        .map((end, lane) => ({ end, lane }))
-        .filter((entry) => entry.end < date)
-        .map((entry) => entry.lane)
-        .reverse();
-      while (cursor < intervals.length && intervals[cursor]!.from === date) {
-        const interval = intervals[cursor++]!;
-        const lane = free.pop() ?? ends.length;
-        ends[lane] = interval.to;
-        lanes.set(interval.path, lane);
-      }
+import { addDays, calendarPeriod, dateKey, monthGrid } from './dates';
+import { Occurrence, Task } from './model';
+export type CalendarView = 'day' | 'week' | 'two-weeks' | 'month' | 'agenda';
+
+/** Pack shared rows by the days actually occupied, including nonconsecutive repeats. */
+export function calendarLanes(days: readonly ReadonlySet<string>[]): Map<string, number> {
+  const series = new Map<string, { mask: number; count: number }>();
+  for (const [index, paths] of days.entries()) {
+    for (const path of paths) {
+      const current = series.get(path) ?? { mask: 0, count: 0 };
+      current.mask |= 1 << index;
+      current.count++;
+      series.set(path, current);
     }
-    weeks.push({ dates: visible, lanes, count: ends.length });
   }
-  return weeks;
+  const shared = [...series].filter(([, group]) => group.count > 1);
+  shared.sort(([a, first], [b, second]) => second.count - first.count || a.localeCompare(b));
+  const masks: number[] = [];
+  const lanes = new Map<string, number>();
+  for (const [path, { mask }] of shared) {
+    const free = masks.findIndex((other) => !(other & mask));
+    const lane = free === -1 ? masks.length : free;
+    masks[lane] = (masks[lane] ?? 0) | mask;
+    lanes.set(path, lane);
+  }
+  return lanes;
 }
+
 export function calendarDays(view: CalendarView, focus: string, month: string): string[] {
-  return view === 'day'
-    ? [focus]
-    : view === 'week'
-      ? periodDates(calendarPeriod(focus, 7).from, 7)
-      : monthGrid(month);
+  if (view === 'day') return [focus];
+  if (view === 'agenda')
+    return Array.from({ length: 7 }, (_, index) => addDays(focus, index)).filter(dateKey);
+  if (view === 'month') return monthGrid(month).filter(dateKey);
+  const monday = calendarPeriod(focus, 7).from;
+  const length = view === 'week' ? 7 : 14;
+  return Array.from({ length }, (_, index) => addDays(monday, index)).filter(dateKey);
 }
-export function workDays(task: Task): string[] {
-  return [...new Set([task.scheduled, ...(task.workDates || [])].filter(Boolean))].sort();
+function workDays(task: Task): string[] {
+  if (!task.workDates?.length) return task.scheduled ? [task.scheduled] : [];
+  return [...new Set([task.scheduled, ...task.workDates].filter(Boolean))].sort();
 }
 /** Work sessions and deadlines are distinct calendar events; recurrence keeps its native keys. */
 export function calendarItems(task: Task, from: string, to: string): Occurrence[] {
-  if (task.kind === 'subscription') return [];
+  if (task.kind === 'subscription' || task.kind === 'payment') return [];
   if (task.recurrence)
     return expand(task, from, to).map((i) => ({ ...i, calendarRole: 'work' as const }));
   const work = workDays(task);
@@ -87,90 +60,16 @@ export function calendarItems(task: Task, from: string, to: string): Occurrence[
       calendarRole: work.includes(date) ? 'work' : 'deadline',
     }));
 }
-export function dayLoad(tasks: readonly Task[], date: string, capacity: number) {
-  let minutes = 0,
-    unestimated = 0;
-  for (const task of tasks) {
-    if (task.kind === 'payment' || task.kind === 'subscription') continue;
-    if (task.recurrence) {
-      const active = calendarItems(task, date, date).filter((i) => isActive(i.status)).length;
-      if (!task.plannedMinutes) unestimated += active;
-      else minutes += task.plannedMinutes * active;
-      continue;
-    }
-    if (!isActive(task.status)) continue;
-    const dates = workDays(task);
-    const planned = dates.includes(date) || (!dates.length && task.due === date);
-    if (!planned) continue;
-    if (!task.plannedMinutes) unestimated++;
-    else {
-      const count = Math.max(1, dates.length);
-      const index = !dates.length ? 0 : dates.indexOf(date);
-      minutes +=
-        Math.floor(task.plannedMinutes / count) + (index < task.plannedMinutes % count ? 1 : 0);
-    }
-  }
-  return {
-    date,
-    minutes: Math.round(minutes),
-    unestimated,
-    capacity,
-    over: minutes > capacity,
-  };
-}
-
-/** Batch the visible range: expand each recurring series once, not once per day. */
-export function dayLoads(
-  tasks: readonly Task[],
-  dates: readonly string[],
-  capacity: number,
-): Map<string, ReturnType<typeof dayLoad>> {
-  const ordered = [...new Set(dates)].sort();
-  const loads = new Map(
-    ordered.map((date) => [date, { date, minutes: 0, unestimated: 0, capacity, over: false }]),
-  );
-  if (!ordered.length) return loads;
-  const add = (date: string, estimate: number | undefined) => {
-    const load = loads.get(date);
-    if (!load) return;
-    if (!estimate) load.unestimated++;
-    else load.minutes += estimate;
-  };
-  for (const task of tasks) {
-    if (task.kind === 'payment' || task.kind === 'subscription') continue;
-    if (task.recurrence) {
-      for (const item of calendarItems(task, ordered[0]!, ordered.at(-1)!))
-        if (isActive(item.status)) add(item.date, task.plannedMinutes);
-      continue;
-    }
-    if (!isActive(task.status)) continue;
-    const work = workDays(task);
-    const selected = work.length ? work : task.due ? [task.due] : [];
-    for (const [index, date] of selected.entries()) {
-      const load = loads.get(date);
-      if (!load) continue;
-      if (!task.plannedMinutes) load.unestimated++;
-      else
-        load.minutes +=
-          Math.floor(task.plannedMinutes / selected.length) +
-          (index < task.plannedMinutes % selected.length ? 1 : 0);
-    }
-  }
-  for (const load of loads.values()) {
-    load.minutes = Math.round(load.minutes);
-    load.over = load.minutes > capacity;
-  }
-  return loads;
-}
-
 /** Presentation only: bounded by visible dates, never work or completion occurrences. */
 export function calendarContinuations(task: Task, visibleDates: readonly string[]): string[] {
   if (
     task.recurrence ||
     task.kind === 'subscription' ||
+    task.kind === 'payment' ||
     !task.scheduled ||
     !task.due ||
-    task.scheduled >= task.due
+    task.scheduled >= task.due ||
+    !visibleDates.length
   )
     return [];
   const work = new Set(workDays(task));

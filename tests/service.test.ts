@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Repository, frontmatter } from '../src/services/repository';
 import { TaskService, TaskDraft } from '../src/services/tasks';
 import { LegacyImporter } from '../src/services/importer';
+import { occurrenceChecklist } from '../src/core/model';
 import { day, addDays } from '../src/core/dates';
 import { expand, taskItem } from '../src/core/selectors';
 import type { App } from 'obsidian';
@@ -73,6 +74,50 @@ test('series completion and manually entered minutes survive reload', async () =
   assert.equal(expand(t, '2026-10-02', '2026-10-03')[0]?.minutes, 17);
   assert.equal(expand(t, '2026-10-02', '2026-10-03')[1]?.status, 'todo');
 });
+test('subtasks and blockers keep independent per-occurrence checkmarks and support Undo', async () => {
+  const { app, repo, service } = fixture();
+  const first = '2026-10-02';
+  const second = '2026-10-03';
+  const base = draft({
+    recurrence: 'FREQ=DAILY',
+    checklist: [{ id: 'first-step', title: 'Choose a provider', done: true }],
+    blockers: [{ id: 'first-step', title: 'Waiting for access', done: false }],
+  });
+  await service.createTask(base);
+  const checklistOn = (task: ReturnType<typeof repo.snapshot>['tasks'][number], key: string) =>
+    occurrenceChecklist(task, true, key);
+  const [a, b] = expand(repo.snapshot().tasks[0]!, first, second);
+  assert.equal(checklistOn(a!.task, first)[0]?.done, true);
+  assert.equal(checklistOn(b!.task, second)[0]?.done, false);
+  await service.saveTask(
+    b!,
+    {
+      ...base,
+      checklist: [{ id: 'first-step', title: 'Compare providers', done: true }],
+      blockers: [{ id: 'first-step', title: 'Waiting for access', done: true }],
+    },
+    0,
+    'todo',
+  );
+  const reload = new Repository(app);
+  await reload.load();
+  const task = reload.snapshot().tasks[0]!;
+  assert.deepEqual(checklistOn(task, first), [
+    { id: 'first-step', title: 'Compare providers', done: true },
+  ]);
+  assert.deepEqual(checklistOn(task, second), checklistOn(task, first));
+  assert.equal(occurrenceChecklist(task, true, first, 'blockers')[0]?.done, false);
+  assert.equal(occurrenceChecklist(task, true, second, 'blockers')[0]?.done, true);
+  assert.equal(task.status, 'todo');
+  await service.undo();
+  assert.deepEqual(checklistOn(repo.snapshot().tasks[0]!, first), base.checklist);
+  assert.equal(checklistOn(repo.snapshot().tasks[0]!, second)[0]?.done, false);
+  assert.equal(
+    occurrenceChecklist(repo.snapshot().tasks[0]!, true, second, 'blockers')[0]?.done,
+    false,
+  );
+});
+
 test('concurrent occurrence writes merge without losing status or minutes', async () => {
   const { repo, service } = fixture();
   await service.createTask(draft({ recurrence: 'FREQ=DAILY' }));
@@ -87,6 +132,25 @@ test('concurrent occurrence writes merge without losing status or minutes', asyn
   assert.equal(t.occurrences['2026-10-02']?.minutes, 23);
   assert.equal(t.occurrences['2026-10-03']?.status, 'failed');
 });
+test('obsolete occurrence controls leave skipped and reconfigured series untouched', async () => {
+  const { app, repo, service } = fixture();
+  const file = await service.createTask(draft({ recurrence: 'FREQ=DAILY' }));
+  const [first, second] = expand(repo.snapshot().tasks[0]!, '2026-10-02', '2026-10-03');
+  await service.skip(first!);
+  const skipped = await app.vault.read(file);
+  await assert.rejects(service.status(first!, 'done'), /changed elsewhere/);
+  await assert.rejects(service.minutes(first!, 5), /changed elsewhere/);
+  await assert.rejects(service.move(first!, '2026-10-04'), /changed elsewhere/);
+  assert.equal(await app.vault.read(file), skipped);
+
+  await service.editTask(file.path, draft());
+  const converted = await app.vault.read(file);
+  await assert.rejects(service.status(second!, 'done'), /changed elsewhere/);
+  await assert.rejects(service.minutes(second!, 5), /changed elsewhere/);
+  await assert.rejects(service.skip(second!), /changed elsewhere/);
+  assert.equal(await app.vault.read(file), converted);
+});
+
 test('cross-month reschedule preserves multi-day duration and supports undo', async () => {
   const { repo, service } = fixture();
   await service.createTask(draft({ scheduled: '2026-10-30', due: '2026-11-02' }));
@@ -339,7 +403,7 @@ test('description saves multiline Markdown atomically with status and undo prese
   assert.equal((await app.vault.read(file)).split('---').slice(2).join('---'), body);
   await service.undo();
   assert.equal(repo.snapshot().tasks[0]?.description, 'Before');
-  assert.equal(repo.snapshot().tasks[0]?.status, 'backlog');
+  assert.equal(repo.snapshot().tasks[0]?.status, 'todo');
 });
 test('returning terminal tasks to any unfinished state clears resolution dates', async () => {
   const { app, repo, service } = fixture();
@@ -348,7 +412,7 @@ test('returning terminal tasks to any unfinished state clears resolution dates',
   for (const status of ['backlog', 'in-progress', 'todo'] as const) {
     await service.status(taskItem(repo.snapshot().tasks[0]!, '2026-10-03'), status);
     const fm = frontmatter(await app.vault.read(file));
-    assert.equal(fm.status, status);
+    assert.equal(fm.status, status === 'backlog' ? 'todo' : status);
     assert.equal(fm.completedDate, undefined);
     assert.equal(fm.failedDate, undefined);
   }
@@ -422,7 +486,7 @@ test('weekday series created on Sunday records initial status on Monday without 
       items.map((i) => i.key),
       ['2026-10-05', '2026-10-06'],
     );
-    assert.equal(items[0]?.status, status);
+    assert.equal(items[0]?.status, status === 'backlog' ? 'todo' : status);
     assert.equal(items[1]?.status, 'todo');
     assert.equal(t.occurrences['2026-10-04'], undefined);
     assert.equal(items[0]?.task.scheduledTime, '14:00');
@@ -715,18 +779,44 @@ test('work dates and planned minutes round-trip, reject invalid input and retain
   await f.service.undo();
   assert.equal(f.repo.snapshot().tasks[0]!.due, '2026-12-31');
 });
-test('project budget writes validate scope, preserve body and support Undo', async () => {
-  const f = fixture();
-  const p = await f.service.createNote('project', 'Budget', {
-    monthlyBudget: 100,
-    budgetCurrency: 'USD',
+test('rescheduling uses the live deadline and rejects an invalid window for saved work days', async () => {
+  const { repo, service } = fixture();
+  const file = await service.createTask(draft({ due: '2026-10-05' }));
+  const old = taskItem(repo.snapshot().tasks[0]!, '2026-10-02');
+  await service.patch(file.path, (fm) => {
+    fm.due = '2026-10-08';
+    fm.workDates = ['2026-10-07'];
   });
-  await f.service.budget(p.path, 200, 'EUR');
-  assert.equal(f.repo.snapshot().projects[0]!.monthlyBudget, 200);
-  await f.service.undo();
-  assert.equal(f.repo.snapshot().projects[0]!.monthlyBudget, 100);
-  await assert.rejects(f.service.budget(p.path, -1, 'USD'));
-  await assert.rejects(f.service.budget(p.path, 1, 'bad'));
+  await assert.rejects(service.move(old, '2026-09-29'), /Invalid work dates/);
+  assert.equal(repo.snapshot().tasks[0]!.due, '2026-10-08');
+  await service.move(old, '2026-10-04');
+  assert.equal(repo.snapshot().tasks[0]!.due, '2026-10-10');
+});
+test('refresh ignores deleted vault handles left in an older scan', async () => {
+  const { app, repo, service } = fixture();
+  const file = await service.createTask(draft());
+  await app.fileManager.trashFile(file);
+  repo.remove(file.path);
+  await repo.refresh(file);
+  assert.equal(repo.snapshot().tasks.length, 0);
+});
+test('body edits and duplicate refreshes do not rebuild the indexed task snapshot', async () => {
+  const { app, repo, service } = fixture();
+  const file = await service.createTask(draft({ title: 'Indexed task' }));
+  const initial = repo.snapshot();
+  let updates = 0;
+  repo.subscribe(() => updates++);
+  await app.vault.modify(file, (await app.vault.read(file)) + '\nBody-only edit.');
+  await repo.refresh(file);
+  assert.equal(repo.snapshot(), initial);
+  assert.equal(updates, 0);
+  await app.fileManager.processFrontMatter(file, (fm) => {
+    fm.title = 'Renamed task';
+  });
+  await repo.refresh(file);
+  await repo.refresh(file);
+  assert.equal(repo.snapshot().tasks[0]?.title, 'Renamed task');
+  assert.equal(updates, 1);
 });
 
 test('release review: malformed or future metadata removes stale entries and notifies views', async () => {

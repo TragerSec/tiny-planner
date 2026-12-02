@@ -4,13 +4,7 @@ import TinyPlanner from '../src/main';
 import { readFileSync } from 'node:fs';
 import { words, messageText } from '../src/ui/i18n';
 import { PlannerView } from '../src/ui/view';
-import {
-  TaskModal,
-  EntityModal,
-  ImportModal,
-  SubscriptionModal,
-  CalendarJumpModal,
-} from '../src/ui/modals';
+import { TaskModal, ImportModal, SubscriptionModal, CalendarJumpModal } from '../src/ui/modals';
 import {
   addDays,
   day,
@@ -19,9 +13,7 @@ import {
   calendarPeriod,
   periodDates,
 } from '../src/core/dates';
-import { periodBuckets } from '../src/ui/dashboard';
 import { expand, taskItem } from '../src/core/selectors';
-import { normalizeTask } from '../src/core/normalize';
 import { TaskDraft } from '../src/services/tasks';
 const mock = require('../tests/mock-obsidian.cjs');
 const tick = () => new Promise((r) => setTimeout(r, 12));
@@ -75,6 +67,14 @@ function change(el: HTMLInputElement | HTMLSelectElement, value: string) {
   el.value = value;
   el.dispatchEvent(new window.Event('change', { bubbles: true }));
 }
+function openFinanceDetails(root: HTMLElement) {
+  const details = root.querySelector<HTMLDetailsElement>('.tp-finance-daily')!;
+  if (!details.open) {
+    details.open = true;
+    details.dispatchEvent(new window.Event('toggle'));
+  }
+}
+
 function submit(form: HTMLFormElement) {
   form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
 }
@@ -83,20 +83,6 @@ function dragEvent(name: string, target: HTMLElement, transfer: any) {
   Object.defineProperty(e, 'dataTransfer', { value: transfer });
   target.dispatchEvent(e);
 }
-test('UI quick Enter-equivalent submit creates task and retains focus/draft fields', async () => {
-  const f = await fixture();
-  try {
-    const title = f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!;
-    title.value = 'Quick created';
-    submit(f.root.querySelector('form')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.title, 'Quick created');
-    assert.equal(title.value, '');
-    assert.equal(document.activeElement, title);
-  } finally {
-    await f.close();
-  }
-});
 test('UI recurring checkbox keeps completed day visible and can reopen', async () => {
   const f = await fixture();
   try {
@@ -136,11 +122,64 @@ test('UI Today includes overdue daily and weekly tasks', async () => {
     await f.plugin.service.createTask(
       draft({ title: 'Weekly', scheduled: addDays(day(), -7), recurrence: 'FREQ=WEEKLY' }),
     );
+    const overdue = f.root.querySelector<HTMLDetailsElement>('.tp-today-overdue')!;
+    assert.equal(overdue.open, false);
+    overdue.open = true;
+    await tick();
     assert.equal(f.root.querySelectorAll('.tp-overdue').length, 2);
   } finally {
     await f.close();
   }
 });
+test('unassigned tasks appear in Inbox instead of Areas and goals', async () => {
+  const f = await fixture();
+  try {
+    await f.plugin.service.createTask(draft({ title: 'Inbox only', scheduled: '' }));
+    click(f.root.querySelector('[data-tab=projects]'));
+    assert.equal(f.root.querySelector('.tp-task-title'), null);
+    click(f.root.querySelector('[data-tab=inbox]'));
+    assert.equal(f.root.querySelector('.tp-task-title')?.textContent, 'Inbox only');
+  } finally {
+    await f.close();
+  }
+});
+
+test('two weeks starts on the current Monday and navigates and restores its mode', async () => {
+  const f = await fixture();
+  try {
+    const monday = calendarPeriod(day(), 7).from;
+    await f.plugin.service.createTask(
+      draft({ title: 'Second week', scheduled: addDays(monday, 8) }),
+    );
+    click(f.root.querySelector('[data-tab=calendar]'));
+    click(f.root.querySelector('[data-calendar-view=two-weeks]'));
+    const days = () =>
+      Array.from(
+        f.root.querySelectorAll<HTMLElement>('.tp-calendar-grid [data-day]'),
+        (cell) => cell.dataset.day,
+      );
+    assert.deepEqual(
+      days(),
+      Array.from({ length: 14 }, (_, offset) => addDays(monday, offset)),
+    );
+    assert.equal(
+      f.root.querySelector('.tp-calendar-grid .tp-task-title')?.textContent,
+      'Second week',
+    );
+    click(f.root.querySelector('.tp-calendar-navigation > button:last-child'));
+    assert.equal(days()[0], addDays(monday, 14));
+    click(f.root.querySelector('.tp-calendar-navigation > button:first-child'));
+    assert.equal(days()[0], monday);
+    f.view.rebuild();
+    assert.equal(
+      f.root.querySelector('[data-calendar-view=two-weeks]')?.getAttribute('aria-pressed'),
+      'true',
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test('UI deleted task goes to trash and Undo restores it', async () => {
   const f = await fixture();
   try {
@@ -269,12 +308,13 @@ test('UI Today/Tomorrow shortcuts change work day and preserve a separate deadli
   try {
     new TaskModal(f.plugin, undefined, { due: addDays(day(), 10) }).open();
     byText(document.querySelector('.tp-modal')!, 'Завтра').click();
-    const dates = [...document.querySelectorAll<HTMLInputElement>('.tp-modal input.tp-date')];
-    assert.equal(dates[0]?.value, formatDate(addDays(day(), 1)));
-    assert.equal(dates[1]?.value, formatDate(addDays(day(), 10)));
+    const date = document.querySelector<HTMLInputElement>('.tp-task-date-field input.tp-date')!;
+    const due = document.querySelector<HTMLInputElement>('[data-section=planning] input.tp-date')!;
+    assert.equal(date.value, formatDate(addDays(day(), 1)));
+    assert.equal(due.value, formatDate(addDays(day(), 10)));
     byText(document.querySelector('.tp-modal')!, 'Сегодня').click();
-    assert.equal(dates[0]?.value, formatDate(day()));
-    assert.equal(dates[1]?.value, formatDate(addDays(day(), 10)));
+    assert.equal(date.value, formatDate(day()));
+    assert.equal(due.value, formatDate(addDays(day(), 10)));
   } finally {
     await f.close();
   }
@@ -283,9 +323,10 @@ test('UI no-date subscription remains undated and disappears when cancelled', as
   const f = await fixture();
   try {
     await f.plugin.service.createTask(draft({ kind: 'subscription', scheduled: '' }));
-    click(f.root.querySelector('[data-tab=subscriptions]'));
+    f.view.navigate('subscriptions');
     click(f.root.querySelector('[data-expense-mode=subscriptions]'));
     assert.equal(f.root.querySelectorAll('.tp-subscription').length, 1);
+    click(f.root.querySelector('.tp-subscription-menu summary'));
     click(f.root.querySelector('.tp-subscription-toggle'));
     await tick();
     assert.equal(f.root.querySelectorAll('.tp-subscription').length, 0);
@@ -333,11 +374,12 @@ test('UI project collapsed state survives external task changes', async () => {
     await f.close();
   }
 });
-test('UI external refresh keeps quick-entry text and focus', async () => {
+test('UI external refresh keeps active search and focus', async () => {
   const f = await fixture();
   try {
     await f.plugin.service.createTask(draft());
-    const title = f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!;
+    click(f.root.querySelector('.tp-filters-toggle'));
+    const title = f.root.querySelector<HTMLInputElement>('input[type=search]')!;
     title.value = 'Unsaved next task';
     title.focus();
     await f.plugin.service.status(taskItem(f.plugin.repo.snapshot().tasks[0]!, day()), 'done');
@@ -432,30 +474,15 @@ test('production CSS hides the custom repeat field and strikes completed/failed 
     await f.close();
   }
 });
-test('UI quick-entry draft survives switching tabs', async () => {
-  const f = await fixture();
-  try {
-    const title = f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!;
-    title.value = 'Keep unsaved draft';
-    title.dispatchEvent(new window.Event('input', { bubbles: true }));
-    click(f.root.querySelector('[data-tab=calendar]'));
-    assert.equal(
-      f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')?.value,
-      'Keep unsaved draft',
-    );
-  } finally {
-    await f.close();
-  }
-});
 test('UI deleted selected project resets filter and keeps tasks in Inbox', async () => {
   const f = await fixture();
   try {
     const p = await f.plugin.service.createNote('project', 'To delete', {});
-    await f.plugin.service.createTask(draft({ project: p.path }));
+    await f.plugin.service.createTask(draft({ project: p.path, scheduled: '' }));
     const filters = f.root.querySelectorAll<HTMLSelectElement>('.tp-filter-panel select');
     change(filters[1]!, p.path);
     await f.plugin.service.trash(p.path);
-    assert.equal(f.root.querySelectorAll('.tp-task').length, 1);
+    assert.equal(f.root.querySelectorAll('.tp-task').length, 0);
     click(f.root.querySelector('[data-tab=inbox]'));
     assert.equal(f.root.querySelectorAll('.tp-task').length, 1);
   } finally {
@@ -548,21 +575,7 @@ test('UI a narrow desktop pane adapts independently of window width and disconne
     await f.close();
   }
 });
-test('UI exhausted skipped series does not offer phantom occurrence actions', async () => {
-  const f = await fixture();
-  try {
-    await f.plugin.service.createTask(draft({ recurrence: 'FREQ=DAILY;COUNT=1' }));
-    await f.plugin.service.skip(taskItem(f.plugin.repo.snapshot().tasks[0]!, day()));
-    click(f.root.querySelector('[data-tab=inbox]'));
-    assert.equal(f.root.querySelector<HTMLButtonElement>('.tp-check')?.disabled, true);
-    assert.equal(f.root.querySelector<HTMLButtonElement>('.tp-fail-button')?.disabled, true);
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-task')?.draggable, false);
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI crowded calendar displays all tasks, project deadlines and subscriptions without more buttons', async () => {
+test('UI crowded calendar displays all tasks and goal deadlines without finance entries or more buttons', async () => {
   const f = await fixture();
   try {
     for (let i = 0; i < 18; i++) await f.plugin.service.createTask(draft({ title: `Task ${i}` }));
@@ -586,7 +599,7 @@ test('UI crowded calendar displays all tasks, project deadlines and subscription
     const cell = f.root.querySelector<HTMLElement>(`[data-day="${day()}"]`)!;
     assert.equal(cell.querySelectorAll('.tp-task').length, 18);
     assert.equal(cell.querySelectorAll('.tp-calendar-project').length, 3);
-    assert.equal(cell.querySelectorAll('.tp-calendar-payment').length, 3);
+    assert.equal(cell.querySelectorAll('.tp-calendar-payment').length, 0);
     assert.equal(f.root.querySelectorAll('.tp-show-more,[data-range-more]').length, 0);
     assert.equal(
       f.plugin.repo.snapshot().tasks.filter((t) => t.kind !== 'subscription').length,
@@ -626,7 +639,7 @@ test('UI large project groups expose every card through pagination', async () =>
       await f.plugin.service.createNote('project', `Project ${i}`, { status: 'active' });
     click(f.root.querySelector('[data-tab=projects]'));
     assert.equal(f.root.querySelectorAll('.tp-project').length, 30);
-    click(f.root.querySelector('.tp-area > .tp-show-more'));
+    click(f.root.querySelector('.tp-area-goals > .tp-show-more'));
     assert.equal(f.root.querySelectorAll('.tp-project').length, 35);
     assert.equal(f.root.querySelectorAll('.tp-task').length, 0);
   } finally {
@@ -638,19 +651,14 @@ test('UI statistics empty/filtered states have zeros, no NaN and no quick-entry 
   const f = await fixture();
   try {
     click(f.root.querySelector('[data-tab=statistics]'));
-    assert.match(f.root.textContent!, /Нет данных для статистики/);
-    assert.equal(f.root.querySelector<HTMLFormElement>('.tp-quick')?.hidden, true);
-    assert.equal(f.root.querySelector('[data-metric=tasks] strong')?.textContent, '0');
-    assert.equal(f.root.querySelector('[data-metric=progress] strong')?.textContent, '—');
-    assert.equal(
-      f.root.querySelectorAll('.tp-activity-details tbody tr').length,
-      periodDates(day(), 30).length,
-    );
+    assert.equal(f.root.querySelector('.tp-quick'), null);
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '0');
+    assert.equal(f.root.querySelector('.tp-activity-details tbody'), null);
+    assert.equal(f.root.querySelectorAll('.tp-activity-total').length, 3);
     assert.doesNotMatch(f.root.textContent!, /NaN|Infinity/);
     const search = f.root.querySelector<HTMLInputElement>('input[type=search]')!;
     search.value = 'No match';
     search.dispatchEvent(new window.Event('input', { bubbles: true }));
-    assert.match(f.root.textContent!, /Нет подходящих задач и проектов/);
     assert.equal(f.root.querySelectorAll('[data-project]').length, 0);
   } finally {
     await f.close();
@@ -661,15 +669,15 @@ test('UI statistics update after resolution, Undo and an external note edit', as
   try {
     const t = await f.plugin.service.createTask(draft());
     click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelector('[data-metric=progress] strong')?.textContent, '0%');
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '0');
     await f.plugin.service.status(taskItem(f.plugin.repo.snapshot().tasks[0]!, day()), 'done');
-    assert.equal(f.root.querySelector('[data-metric=progress] strong')?.textContent, '100%');
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '1');
     assert.equal(
       f.root.querySelectorAll('.tp-activity-chart .tp-chart-point:not([data-value="0"])').length,
       1,
     );
     await f.plugin.service.undo();
-    assert.equal(f.root.querySelector('[data-metric=progress] strong')?.textContent, '0%');
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '0');
     const file = f.app.vault.getAbstractFileByPath(t.path);
     f.root.querySelector<HTMLButtonElement>('[data-period="7"]')!.focus();
     await f.app.fileManager.processFrontMatter(file, (fm: any) => {
@@ -678,8 +686,8 @@ test('UI statistics update after resolution, Undo and an external note edit', as
       fm.actualMinutes = 35;
     });
     await tick();
-    assert.equal(f.root.querySelector('[data-metric=progress] strong')?.textContent, '0%');
-    assert.match(f.root.querySelector('[data-metric=time]')!.textContent!, /35/);
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '0');
+    assert.match(f.root.querySelector('.tp-total-time')!.textContent!, /35/);
     assert.equal(f.root.querySelectorAll('.tp-activity-chart path.tp-chart-failed').length, 1);
     assert.equal(document.activeElement, f.root.querySelector('[data-period="7"]'));
   } finally {
@@ -706,9 +714,11 @@ test('UI period selection changes the bounded daily table and preserves disclosu
     await tick();
     click(f.root.querySelector('[data-period="7"]'));
     assert.equal(f.root.querySelectorAll('.tp-activity-details tbody tr').length, 7);
+    const monthStart = calendarPeriod(day(), 30).from;
+    const week = calendarPeriod(day(), 7);
     assert.equal(
       f.root.querySelectorAll('.tp-activity-chart .tp-chart-point:not([data-value="0"])').length,
-      0,
+      Number(monthStart >= week.from && monthStart <= week.to),
     );
     assert.equal(f.root.querySelector<HTMLDetailsElement>('.tp-activity-details')!.open, true);
     assert.equal(document.activeElement, f.root.querySelector('[data-period="7"]'));
@@ -725,71 +735,81 @@ test('UI period selection changes the bounded daily table and preserves disclosu
     await f.close();
   }
 });
-test('UI statistics paginate a modest 25-project fixture without accumulating DOM rows', async () => {
+test('recurring tasks use one shared description even when the editor is rebuilt', async () => {
   const f = await fixture();
   try {
-    for (let i = 0; i < 25; i++)
-      await f.plugin.service.createNote('project', `Project ${String(i).padStart(2, '0')}`, {});
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelectorAll('.tp-project-stats tbody tr').length, 12);
-    assert.match(f.root.querySelector('.tp-stats-pager')!.textContent!, /1 \/ 3/);
-    click(f.root.querySelector('[data-page-action=next]'));
-    assert.equal(f.root.querySelectorAll('.tp-project-stats tbody tr').length, 12);
-    click(f.root.querySelector('[data-page-action=next]'));
-    assert.equal(f.root.querySelectorAll('.tp-project-stats tbody tr').length, 1);
-    const search = f.root.querySelector<HTMLInputElement>('input[type=search]')!;
-    search.value = 'Project 00';
-    search.dispatchEvent(new window.Event('input', { bubbles: true }));
-    assert.equal(f.root.querySelectorAll('.tp-project-stats tbody tr').length, 1);
-    assert.equal(f.root.querySelector('[data-metric=projects] strong')?.textContent, '1');
-    assert.equal(f.root.querySelector('.tp-stats-pager'), null);
-  } finally {
-    await f.close();
-  }
-});
-test('UI task/project/area filters give consistent dashboard totals including empty projects', async () => {
-  const f = await fixture();
-  try {
-    const a = await f.plugin.service.createNote('area', 'Work', {});
-    const p = await f.plugin.service.createNote('project', 'Release', { area: a.path });
-    await f.plugin.service.createNote('project', 'Empty', { area: a.path });
-    await f.plugin.service.createTask(draft({ project: p.path }));
-    await f.plugin.service.createTask(draft({ title: 'Inbox' }));
-    click(f.root.querySelector('[data-tab=statistics]'));
-    change(f.root.querySelector<HTMLSelectElement>('.tp-filter-panel select')!, a.path);
-    assert.equal(f.root.querySelector('[data-metric=tasks] strong')?.textContent, '1');
-    assert.equal(f.root.querySelector('[data-metric=projects] strong')?.textContent, '2');
-    change(f.root.querySelectorAll<HTMLSelectElement>('.tp-filter-panel select')[1]!, p.path);
-    assert.equal(f.root.querySelector('[data-metric=projects] strong')?.textContent, '1');
-    assert.equal(f.root.querySelector('.tp-project-stats tbody td')?.textContent, '1');
-  } finally {
-    await f.close();
-  }
-});
-test('UI dashboard keeps hostile titles as text and instances retain independent periods', async () => {
-  const f = await fixture();
-  let second: PlannerView | undefined;
-  try {
-    await f.plugin.service.createNote('project', '<img src=x onerror=alert(1)>', {});
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.match(
-      f.root.querySelector('.tp-project-stats')!.textContent!,
-      /<img src=x onerror=alert\(1\)>/,
-    );
-    assert.equal(f.root.querySelectorAll('.tp-dashboard img, .tp-dashboard script').length, 0);
-    click(f.root.querySelector('[data-period="7"]'));
-    second = new PlannerView({ app: f.app } as any, f.plugin);
-    await second.onOpen();
-    click(second.contentEl.querySelector('[data-tab=statistics]'));
+    const description = 'Line one\n\nLine two';
+    await f.plugin.service.createTask(draft({ recurrence: 'FREQ=DAILY', description }));
+    const task = f.plugin.repo.snapshot().tasks[0]!;
+    const [first, second] = expand(task, day(), addDays(day(), 1));
+    const editor = new TaskModal(f.plugin, first);
+    editor.open();
+    editor.onOpen();
+    assert.equal(editor.contentEl.querySelectorAll('textarea.tp-description').length, 1);
     assert.equal(
-      second.contentEl.querySelector('[data-period="30"]')?.getAttribute('aria-pressed'),
-      'true',
+      editor.contentEl.querySelector<HTMLTextAreaElement>('textarea.tp-description')?.value,
+      description,
     );
-    assert.equal(f.root.querySelector('[data-period="7"]')?.getAttribute('aria-pressed'), 'true');
-    const ids = [...document.querySelectorAll('[id]')].map((node) => node.id);
-    assert.equal(new Set(ids).size, ids.length);
+    submit(editor.contentEl.querySelector('form')!);
+    await tick();
+    assert.equal(f.plugin.repo.snapshot().tasks[0]?.description, description);
+    const other = new TaskModal(f.plugin, second);
+    other.open();
+    assert.equal(
+      other.contentEl.querySelector<HTMLTextAreaElement>('textarea.tp-description')?.value,
+      description,
+    );
   } finally {
-    await second?.onClose();
+    await f.close();
+  }
+});
+test('UI checklist saves and the card shows progress without closing the task', async () => {
+  const f = await fixture();
+  try {
+    const modal = new TaskModal(f.plugin, undefined, { scheduled: day() });
+    modal.open();
+    const root = modal.contentEl;
+    root.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Оформить страховку';
+    const checklist = root.querySelector<HTMLElement>('.tp-checklist')!;
+    const composer = checklist.querySelector<HTMLInputElement>('.tp-checklist-composer input')!;
+    composer.value = 'Сравнить варианты';
+    composer.dispatchEvent(
+      new f.dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    assert.equal(composer.value, '');
+    composer.value = 'Выбрать врача';
+    root.querySelector<HTMLInputElement>(
+      '[data-section=blockers] .tp-checklist-composer input',
+    )!.value = '   ';
+    checklist.querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+    submit(root.querySelector('form')!);
+    await tick();
+    const task = f.plugin.repo.snapshot().tasks[0]!;
+    assert.equal(task.checklist?.[0]?.done, true);
+    assert.equal(task.checklist?.[1]?.done, false);
+    assert.equal(task.checklist?.[1]?.title, 'Выбрать врача');
+    assert.equal(task.blockers?.length ?? 0, 0);
+    assert.equal(task.status, 'todo');
+    const meter = () => f.root.querySelector('.tp-checklist-progress');
+    assert.equal(meter()?.getAttribute('role'), 'progressbar');
+    assert.equal(meter()?.getAttribute('aria-valuenow'), '1');
+    assert.equal(meter()?.getAttribute('aria-valuemax'), '2');
+    assert.equal(meter()?.textContent, '');
+
+    const edit = new TaskModal(f.plugin, taskItem(task, day()));
+    edit.open();
+    assert.equal(
+      edit.contentEl.querySelector<HTMLInputElement>('.tp-checklist input[type=checkbox]')?.checked,
+      true,
+    );
+    edit.contentEl
+      .querySelector<HTMLButtonElement>('.tp-checklist-step:nth-child(2) button')!
+      .click();
+    submit(edit.contentEl.querySelector('form')!);
+    await tick();
+    assert.equal(meter()?.getAttribute('aria-valuenow'), '1');
+    assert.equal(meter()?.getAttribute('aria-valuemax'), '1');
+  } finally {
     await f.close();
   }
 });
@@ -812,20 +832,12 @@ test('UI task description supports multiline lists and all workflow states', asy
     const task = f.plugin.repo.snapshot().tasks[0]!;
     assert.equal(task.status, 'backlog');
     assert.ok(task.description.includes('\n- [ ] Release'));
-    click(f.root.querySelector('[data-tab=kanban]'));
-    assert.equal(f.root.querySelectorAll('.tp-board-column').length, 5);
-    change(f.root.querySelector<HTMLSelectElement>('[data-board-scope]')!, 'all');
-    const card = f.root.querySelector<HTMLSelectElement>('.tp-board-card select')!;
-    change(card, 'in-progress');
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.status, 'in-progress');
-    assert.equal(f.root.querySelectorAll('[data-status="in-progress"] .tp-board-card').length, 1);
-    await f.plugin.service.undo();
-    assert.equal(f.root.querySelectorAll('[data-status=backlog] .tp-board-card').length, 1);
+    assert.equal(f.root.querySelector('.tp-quick'), null);
   } finally {
     await f.close();
   }
 });
+
 test('UI date setting controls entry and labels; invalid dates cannot silently become undated', async () => {
   const f = await fixture();
   try {
@@ -854,45 +866,55 @@ test('UI date setting controls entry and labels; invalid dates cannot silently b
     await f.close();
   }
 });
-test('UI board pagination bounds cards without creating any vault notes', async () => {
+test('the task creation shortcut follows Obsidian popout windows and detaches on close', async () => {
   const f = await fixture();
   try {
-    const original = f.plugin.repo.snapshot.bind(f.plugin.repo);
-    const snap = original();
-    // 100 synthetic in-memory cards. No vault files or projects created.
-    const tasks = Array.from({ length: 100 }, (_, i) =>
-      normalizeTask(`synthetic/${i}.md`, {
-        title: `Card ${String(i).padStart(2, '0')}`,
-        status: 'backlog',
-        description: '<img src=x onerror=alert(1)>',
-      }),
-    );
-    f.plugin.repo.snapshot = () => ({ ...snap, tasks });
-    click(f.root.querySelector('[data-tab=kanban]'));
-    assert.equal(f.root.querySelectorAll('.tp-board-card').length, 0);
-    change(f.root.querySelector<HTMLSelectElement>('[data-board-scope]')!, 'undated');
-    assert.equal(f.root.querySelectorAll('.tp-board-card').length, 12);
-    assert.equal(f.root.querySelector('.tp-board-pager small')?.textContent, '1 / 9');
-    assert.equal(f.root.querySelectorAll('.tp-board-card img').length, 0);
-    click(f.root.querySelector('[aria-label="Следующие карточки · Отложено"]'));
-    assert.equal(f.root.querySelectorAll('.tp-board-card').length, 12);
-    assert.equal(f.root.querySelector('.tp-board-pager small')?.textContent, '2 / 9');
-    f.plugin.repo.snapshot = original;
-    assert.equal(f.app.vault.getMarkdownFiles().length, 0);
+    f.plugin.settings.taskShortcuts = { add: 'Ctrl+Alt+J' };
+    const iframe = document.createElement('iframe');
+    document.body.appendChild(iframe);
+    const popout = iframe.contentWindow!;
+    const press = () =>
+      popout.document.body.dispatchEvent(
+        new f.dom.window.KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          code: 'KeyJ',
+          ctrlKey: true,
+          altKey: true,
+        }),
+      );
+    f.app.workspace.emit('window-open', {}, popout);
+    assert.equal(press(), false);
+    assert.ok(document.querySelector('.tp-task-create'));
+    click(byText(document.querySelector('.tp-modal')!, 'Отмена'));
+    f.app.workspace.emit('window-close', {}, popout);
+    assert.equal(press(), true);
+    assert.equal(document.querySelector('.tp-task-create'), null);
   } finally {
     await f.close();
   }
 });
-
 test('declarative settings remain searchable alongside the legacy settings tab', async () => {
   const f = await fixture();
   try {
     const tab = (f.plugin as any).settingTabs[0];
     const names = tab
       .getSettingDefinitions()
-      .map((definition: { name: string }) => definition.name);
+      .flatMap((group: { items: { name: string }[] }) => group.items.map((item) => item.name));
     const w = words(f.plugin.settings.language);
-    assert.deepEqual(names, [w.folder, w.language, w.dateFormat, w.capacity, w.uiScale, w.import]);
+    assert.deepEqual(names, [
+      w.folder,
+      w.language,
+      w.dateFormat,
+      w.expenseCurrency,
+      w.uiScale,
+      w.add,
+      w.edit,
+      w.shortcutComplete,
+      w.planTask,
+      w.backupTitle,
+      w.import,
+    ]);
     tab.display(); // Retain compatibility with Obsidian versions older than 1.13.
     assert.equal(tab.containerEl.querySelectorAll('select').length >= 2, true);
     f.app.workspace.getLeavesOfType = () => [{ view: f.view }];
@@ -902,7 +924,7 @@ test('declarative settings remain searchable alongside the legacy settings tab',
     await tick();
     assert.equal(f.plugin.settings.language, 'en');
     assert.equal((f.plugin as any).data.language, 'en');
-    assert.equal(tab.settingItems[0].name, words('en').folder);
+    assert.equal(tab.settingItems[0].items[0].name, words('en').folder);
     assert.ok(f.root.querySelector('[data-tab=today]')?.textContent?.includes('Today'));
     const controls = [...tab.containerEl.querySelectorAll('select')] as HTMLSelectElement[];
     change(
@@ -911,7 +933,7 @@ test('declarative settings remain searchable alongside the legacy settings tab',
     );
     await tick();
     assert.equal(f.plugin.settings.dateFormat, 'iso');
-    assert.equal(f.root.querySelector<HTMLInputElement>('.tp-quick .tp-date')?.value, day());
+
     change(
       controls.find((s) => s.options[0]?.value === '85')!,
       '115',
@@ -942,7 +964,7 @@ test('settings language changes work without the Obsidian 1.13 update API', asyn
     assert.equal((f.plugin as any).data.language, 'en');
     assert.ok(tab.containerEl.textContent.includes(words('en').folder));
     // Exercise the fallback even if a caller invokes a modern render callback.
-    const language = tab.getSettingDefinitions()[1];
+    const language = tab.getSettingDefinitions()[0].items[1];
     tab.containerEl.replaceChildren();
     language.render(new mock.Setting(tab.containerEl));
     change(tab.containerEl.querySelector('select'), 'ru');
@@ -971,88 +993,22 @@ test('UI settings date dropdown persists selection and rebuilds open views', asy
     assert.equal(f.plugin.settings.dateFormat, 'mdy');
     assert.equal((f.plugin as any).data.dateFormat, 'mdy');
     assert.equal(
-      f.root.querySelector<HTMLInputElement>('.tp-quick .tp-date')?.value,
+      f.root.querySelector<HTMLTimeElement>('.tp-header-date')?.textContent,
       formatDate(day(), 'mdy'),
     );
     change(control, 'iso');
     await tick();
-    assert.equal(f.root.querySelector<HTMLInputElement>('.tp-quick .tp-date')?.value, day());
   } finally {
     await f.close();
   }
 });
 
-test('UI invalid quick date is reported for Details without uncaught errors or lost draft', async () => {
-  const f = await fixture();
-  try {
-    const errors: string[] = [];
-    window.addEventListener('error', (e) => errors.push(e.message));
-    const title = f.root.querySelector<HTMLInputElement>(
-      '.tp-quick input[type=text]:not(.tp-date)',
-    )!;
-    title.value = 'Keep draft';
-    f.root.querySelector<HTMLInputElement>('.tp-quick .tp-date')!.value = '31.02.2026';
-    click(f.root.querySelector('[aria-label="Подробнее"]'));
-    await tick();
-    assert.deepEqual(errors, []);
-    assert.equal(document.querySelectorAll('.tp-modal').length, 0);
-    click(f.root.querySelector('[data-tab=kanban]'));
-    assert.equal(f.root.querySelector<HTMLInputElement>('.tp-quick .tp-date')!.value, '31.02.2026');
-    assert.equal(f.plugin.repo.snapshot().tasks.length, 0);
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI project creation/edit, quick capture and details expose the same five statuses', async () => {
-  const f = await fixture();
-  try {
-    const project = new EntityModal(f.plugin, 'project');
-    project.open();
-    project.contentEl.querySelector<HTMLInputElement>('input')!.value = 'Production project';
-    const status = project.contentEl.querySelectorAll<HTMLSelectElement>('select')[1]!;
-    assert.deepEqual(
-      [...status.options].map((o) => o.value),
-      ['backlog', 'todo', 'in-progress', 'done', 'failed'],
-    );
-    change(status, 'in-progress');
-    submit(project.contentEl.querySelector('form')!);
-    await tick();
-    const p = f.plugin.repo.snapshot().projects[0]!;
-    assert.equal(p.status, 'in-progress');
-    const edit = new EntityModal(f.plugin, 'project', p);
-    edit.open();
-    const editStatus = edit.contentEl.querySelectorAll<HTMLSelectElement>('select')[1]!;
-    assert.equal(editStatus.value, 'in-progress');
-    change(editStatus, 'failed');
-    submit(edit.contentEl.querySelector('form')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().projects[0]?.status, 'failed');
-    await f.plugin.service.undo();
-    assert.equal(f.plugin.repo.snapshot().projects[0]?.status, 'in-progress');
-    const quick = f.root.querySelector<HTMLSelectElement>('.tp-quick select[aria-label="Статус"]')!;
-    change(quick, 'backlog');
-    f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!.value = 'Quick backlog';
-    click(f.root.querySelector('.tp-quick [aria-label="Подробнее"]'));
-    const modal = document.querySelector('.tp-modal')!;
-    const detail = [...modal.querySelectorAll('select')].find(
-      (s) => s.options[0]?.value === 'backlog',
-    )!;
-    assert.equal(detail.value, 'backlog');
-    click(byText(modal as HTMLElement, 'Отмена'));
-    submit(f.root.querySelector('.tp-quick')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.status, 'backlog');
-  } finally {
-    await f.close();
-  }
-});
 test('UI subscriptions have dedicated forms, financial totals and cancel/resume Undo', async () => {
   const f = await fixture();
   try {
-    click(f.root.querySelector('[data-tab=subscriptions]'));
+    f.view.navigate('subscriptions');
     click(f.root.querySelector('[data-expense-mode=subscriptions]'));
-    assert.equal(f.root.querySelector<HTMLFormElement>('.tp-quick')!.hidden, true);
+    assert.equal(f.root.querySelector('.tp-quick'), null);
     click(byText(f.root, 'Добавить подписку'));
     const modal = document.querySelector<HTMLElement>('.tp-modal')!;
     modal.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Safe service';
@@ -1072,6 +1028,7 @@ test('UI subscriptions have dedicated forms, financial totals and cancel/resume 
       f.plugin.service.status(taskItem(task, day()), 'done'),
       /no task workflow/,
     );
+    click(f.root.querySelector('.tp-subscription-menu summary'));
     click(f.root.querySelector('.tp-subscription-toggle'));
     await tick();
     assert.equal(f.root.querySelectorAll('.tp-subscription').length, 0);
@@ -1081,18 +1038,19 @@ test('UI subscriptions have dedicated forms, financial totals and cancel/resume 
       'cancelled',
     );
     assert.equal(f.root.querySelectorAll('.tp-subscription').length, 1);
+    click(f.root.querySelector('.tp-subscription-menu summary'));
     click(f.root.querySelector('.tp-subscription-toggle'));
     await tick();
     assert.equal(f.plugin.repo.snapshot().tasks[0]?.subscriptionActive, true);
     await f.plugin.service.undo();
     assert.equal(f.plugin.repo.snapshot().tasks[0]?.subscriptionActive, false);
     for (const tab of ['today', 'inbox', 'upcoming', 'calendar', 'kanban', 'projects']) {
-      click(f.root.querySelector(`[data-tab=${tab}]`));
+      f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
       assert.equal(f.root.querySelectorAll('.tp-task, .tp-board-card').length, 0, tab);
     }
     click(f.root.querySelector('[data-tab=statistics]'));
+    click(f.root.querySelector('[data-stats-mode=business]'));
     assert.equal(f.root.querySelectorAll('.tp-dashboard').length, 1);
-    assert.ok(f.root.textContent!.includes('Нет данных для статистики'));
     const legacy = new TaskModal(f.plugin, taskItem(task, day()));
     legacy.open();
     assert.equal(
@@ -1199,52 +1157,20 @@ test('translations cover matching dictionaries, Boards, commands and actionable 
   );
   const f = await fixture();
   try {
-    assert.equal((f.plugin as any).commands.length, 8);
+    assert.equal((f.plugin as any).commands.length, 10);
     assert.ok((f.plugin as any).commands.some((c: any) => c.name === 'Открыть планировщик'));
     f.plugin.settings.language = 'en';
     f.plugin.registerCommands();
-    assert.equal((f.plugin as any).commands.length, 8);
+    assert.equal((f.plugin as any).commands.length, 10);
     assert.ok((f.plugin as any).commands.some((c: any) => c.name === 'Open planner'));
     f.plugin.settings.language = 'ru';
     f.plugin.registerCommands();
-    assert.equal((f.plugin as any).commands.length, 8);
-    assert.equal(f.root.querySelector('[data-tab=kanban]')?.textContent?.includes('Доски'), true);
+    assert.equal((f.plugin as any).commands.length, 10);
+    assert.equal(f.root.querySelector('[data-today-mode=board]')?.textContent, 'Доска');
   } finally {
     await f.close();
   }
 });
-test('quick form and modal save optional appointment time and display priority meaning', async () => {
-  const f = await fixture();
-  try {
-    f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!.value = 'Экзамен';
-    f.root.querySelector<HTMLInputElement>('.tp-quick .tp-time')!.value = '14:00';
-    submit(f.root.querySelector('form')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.scheduledTime, '14:00');
-    assert.equal(f.root.querySelector('.tp-appointment-time')?.textContent, '14:00');
-    const t = f.plugin.repo.snapshot().tasks[0]!;
-    const modal = new TaskModal(f.plugin, taskItem(t, day()));
-    modal.open();
-    assert.equal(document.querySelector<HTMLInputElement>('.tp-modal .tp-time')?.value, '14:00');
-    document.querySelector<HTMLInputElement>('.tp-modal .tp-time')!.value = '09:00';
-    const selects = document.querySelectorAll<HTMLSelectElement>('.tp-modal select');
-    const priority = [...selects].find((n) => [...n.options].some((o) => o.value === 'high'))!;
-    change(priority, 'high');
-    submit(document.querySelector('.tp-modal form')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.scheduledTime, '09:00');
-    assert.equal(f.root.querySelector('.tp-priority')?.textContent, '!');
-    assert.equal(
-      f.root.querySelector('.tp-priority')?.getAttribute('aria-label'),
-      'Высокий приоритет',
-    );
-    assert.ok(f.root.querySelector('.tp-high-priority'));
-    modal.close();
-  } finally {
-    await f.close();
-  }
-});
-
 test('Russian translations cover literal production validation errors without generic fallback', () => {
   for (const file of [
     'src/core/recurrence.ts',
@@ -1297,6 +1223,8 @@ test('calendar picker chooses dates and years, clears values and updates repeat 
     const endPicker = end
       .closest('.tp-date-control')!
       .querySelector<HTMLElement>('.tp-picker-popup')!;
+    change(endPicker.querySelector<HTMLSelectElement>('[data-picker-control=year]')!, '2026');
+    change(endPicker.querySelector<HTMLSelectElement>('[data-picker-control=month]')!, '10');
     click(endPicker.querySelector('[data-picker-day="2026-10-09"]'));
     assert.equal(end.value, '09.10.2026');
     click(end.closest('.tp-date-control')!.querySelector('.tp-date-picker-button'));
@@ -1307,21 +1235,21 @@ test('calendar picker chooses dates and years, clears values and updates repeat 
     await f.close();
   }
 });
-test('guide is last in navigation, localized in both UI languages and carries safe author metadata', async () => {
+test('guide opens from the command palette, localized in both UI languages and carries safe author metadata', async () => {
   const f = await fixture();
   try {
     (f.plugin as any).manifest = { author: 'Author <img src=x>', version: '1.0.0' };
     const tabs = [...f.root.querySelectorAll<HTMLElement>('[data-tab]')];
-    assert.equal(tabs.at(-1)?.dataset.tab, 'manualTab');
-    click(tabs.at(-1)!);
+    assert.equal(tabs.at(-1)?.dataset.tab, 'statistics');
+    f.view.navigate('manualTab');
     assert.ok(f.root.querySelector('.tp-manual'));
     assert.equal(f.root.querySelector<HTMLElement>('.tp-manual')?.lang, 'ru');
     assert.match(f.root.querySelector('.tp-manual')!.textContent!, /[А-Яа-яЁё]/);
-    assert.match(f.root.querySelector('.tp-manual')!.textContent || '', /Сфера → проект → задача/);
+    assert.match(f.root.querySelector('.tp-manual')!.textContent || '', /Сфера → цель → задача/);
     assert.match(f.root.querySelector('.tp-manual')!.textContent || '', /Author <img src=x>/);
     assert.equal(f.root.querySelectorAll('.tp-manual img').length, 0);
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-quick')!.hidden, true);
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-filters')!.hidden, true);
+    assert.equal(f.root.querySelector('.tp-quick'), null);
+    assert.equal(f.root.querySelector<HTMLElement>('.tp-filter-panel')!.hidden, true);
     for (const tab of [
       'today',
       'inbox',
@@ -1329,17 +1257,16 @@ test('guide is last in navigation, localized in both UI languages and carries sa
       'calendar',
       'projects',
       'kanban',
-      'subscriptions',
       'statistics',
     ]) {
-      click(f.root.querySelector(`[data-tab=${tab}]`));
+      f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
       assert.equal(f.root.querySelectorAll('.tp-help, .tp-board-help, .tp-tagline').length, 0);
     }
     f.plugin.settings.language = 'en';
-    click(f.root.querySelector('[data-tab=manualTab]'));
-    assert.equal(f.root.querySelector('[data-tab=manualTab]')?.textContent, 'Guide');
+    f.view.navigate('manualTab');
+    assert.equal(f.root.querySelector('.tp-header h1')?.textContent, 'Guide');
     assert.equal(f.root.querySelector<HTMLElement>('.tp-manual')?.lang, 'en');
-    assert.match(f.root.querySelector('.tp-manual')?.textContent || '', /Area → project → task/);
+    assert.match(f.root.querySelector('.tp-manual')?.textContent || '', /Area → goal → task/);
     assert.doesNotMatch(f.root.querySelector('.tp-manual')!.textContent!, /[А-Яа-яЁё]/);
   } finally {
     await f.close();
@@ -1388,24 +1315,24 @@ test('priority sits with titles and guide contains chapters, contents and divide
     const row = f.root.querySelector('.tp-high-priority')!;
     assert.ok(row.querySelector('.tp-task-heading .tp-priority'));
     assert.equal(row.querySelector('.tp-task-meta .tp-priority'), null);
-    click(f.root.querySelector('[data-tab=kanban]'));
+    f.view.navigate('kanban');
     assert.ok(f.root.querySelector('.tp-board-card .tp-task-heading .tp-priority'));
-    click(f.root.querySelector('[data-tab=manualTab]'));
-    assert.equal(f.root.querySelectorAll('.tp-manual section').length, 13);
-    assert.equal(f.root.querySelectorAll('.tp-manual-divider').length, 12);
-    assert.equal(f.root.querySelectorAll('ol.tp-manual-links a.tp-manual-link').length, 13);
+    f.view.navigate('manualTab');
+    assert.equal(f.root.querySelectorAll('.tp-manual section').length, 11);
+    assert.equal(f.root.querySelectorAll('.tp-manual-divider').length, 10);
+    assert.equal(f.root.querySelectorAll('ol.tp-manual-links a.tp-manual-link').length, 11);
     const contents = f.root.querySelector('.tp-manual-contents')!;
     assert.equal(contents.getAttribute('aria-label'), null);
     for (const link of f.root.querySelectorAll<HTMLAnchorElement>('.tp-manual-link')) {
       assert.ok(f.root.querySelector(link.getAttribute('href')!));
     }
-    assert.equal(f.root.querySelectorAll('.tp-manual-heading .tp-manual-number').length, 13);
+    assert.equal(f.root.querySelectorAll('.tp-manual-heading .tp-manual-number').length, 11);
   } finally {
     await f.close();
   }
 });
 
-test('calendar puts completed work first, orders times within states and keeps payments at the bottom', async () => {
+test('calendar puts completed work first, orders times within states and excludes finance', async () => {
   const f = await fixture();
   try {
     for (const [title, status, scheduledTime] of [
@@ -1417,7 +1344,7 @@ test('calendar puts completed work first, orders times within states and keeps p
     ] as const)
       await f.plugin.service.createTask(draft({ title, status, scheduledTime }));
     await f.plugin.service.saveSubscription({
-      title: 'YouTube Premium',
+      title: 'Video archive',
       scheduled: day(),
       active: true,
       amount: 14,
@@ -1432,26 +1359,22 @@ test('calendar puts completed work first, orders times within states and keeps p
       [...cell.querySelectorAll('.tp-task-title')].map((n) => n.textContent),
       ['Done late', 'Done untimed', 'Failed', 'Open early', 'Open late'],
     );
-    assert.equal(
-      cell.querySelector('.tp-calendar-billing')?.parentElement?.lastElementChild?.className,
-      'tp-calendar-billing',
-    );
-    assert.match(cell.querySelector('.tp-calendar-payment')!.textContent!, /YouTube Premium.*14/);
+    assert.doesNotMatch(cell.textContent!, /Video archive/);
     assert.equal(f.root.querySelectorAll('.tp-task[data-path*="YouTube"]').length, 0);
     assert.equal(
-      cell.querySelector('.tp-workflow-label')?.classList.contains('tp-visually-hidden'),
-      true,
+      cell.querySelector('.tp-check')?.getAttribute('aria-description'),
+      words('ru').done,
     );
   } finally {
     await f.close();
   }
 });
-test('calendar forecasts next month separately from work and respects filters, cancellation and Undo', async () => {
+test('subscription forecasts stay in Payments and respect cancellation, filters and Undo', async () => {
   const f = await fixture();
   try {
     const p = await f.plugin.service.createNote('project', 'Video', {});
     await f.plugin.service.saveSubscription({
-      title: 'YouTube Premium',
+      title: 'Video archive',
       scheduled: day().slice(0, 7) + '-01',
       active: true,
       amount: 14,
@@ -1460,26 +1383,22 @@ test('calendar forecasts next month separately from work and respects filters, c
       project: p.path,
       description: '',
     });
-    const t = f.plugin.repo.snapshot().tasks[0]!;
-    click(f.root.querySelector('[data-tab=calendar]'));
-    click(f.root.querySelector(`.tp-calendar-toolbar [aria-label="${words('ru').next}"]`));
-    const date = shiftMonth(day(), 1);
-    const payment = () => f.root.querySelector(`[data-day="${date}"] .tp-calendar-payment`);
-    assert.ok(payment());
-    assert.equal(f.root.querySelectorAll('.tp-task').length, 0);
-    await f.plugin.service.subscriptionActive(t, false);
-    assert.equal(payment(), null);
+    const task = f.plugin.repo.snapshot().tasks[0]!;
+    f.view.navigate('calendar');
+    assert.doesNotMatch(f.root.querySelector('.tp-main')!.textContent!, /Video archive/);
+    f.view.navigate('payments');
+    const forecast = () => f.root.querySelector('.tp-finance-plan')?.textContent || '';
+    // A one-month horizon can exclude a charge already passed. Use the full year.
+    click(f.root.querySelector('[data-period="365"]'));
+    assert.match(forecast(), /Video archive/);
+    await f.plugin.service.subscriptionActive(task, false);
+    assert.doesNotMatch(forecast(), /Video archive/);
     await f.plugin.service.undo();
-    assert.ok(payment());
+    assert.match(forecast(), /Video archive/);
     const search = f.root.querySelector<HTMLInputElement>('input[type=search]')!;
     search.value = 'No match';
     search.dispatchEvent(new window.Event('input', { bubbles: true }));
-    assert.equal(payment(), null);
-    search.value = 'YouTube';
-    search.dispatchEvent(new window.Event('input', { bubbles: true }));
-    assert.ok(payment());
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelector('[data-metric=tasks] strong')?.textContent, '0');
+    assert.doesNotMatch(forecast(), /Video archive/);
   } finally {
     await f.close();
   }
@@ -1489,49 +1408,44 @@ test('dashboard removes reopened minutes from primary totals and time chart, kee
   try {
     await f.plugin.service.createTask(draft({ status: 'done', minutes: 32 }));
     click(f.root.querySelector('[data-tab=statistics]'));
-    assert.match(f.root.querySelector('[data-metric=time]')!.textContent!, /32/);
+    click(f.root.querySelector('[data-work-chart=time]'));
+    assert.match(f.root.querySelector('.tp-total-time')!.textContent!, /32/);
     assert.equal(
       f.root.querySelectorAll('.tp-time-chart .tp-chart-point:not([data-value="0"])').length,
       1,
     );
-    assert.equal(f.root.querySelectorAll('.tp-workflow-ring circle').length, 2);
+    assert.equal(f.root.querySelector('.tp-total-done dd')?.textContent, '1');
     await f.plugin.service.status(
       taskItem(f.plugin.repo.snapshot().tasks[0]!, day()),
       'in-progress',
     );
-    assert.match(f.root.querySelector('[data-metric=time]')!.textContent!, /0 ч 0 мин/);
+    assert.match(f.root.querySelector('.tp-total-time')!.textContent!, /0 мин/);
     assert.equal(
       f.root.querySelectorAll('.tp-time-chart .tp-chart-point:not([data-value="0"])').length,
       0,
     );
     assert.equal(f.plugin.repo.snapshot().tasks[0]?.minutes, 32);
-    assert.equal(f.root.querySelector<HTMLDetailsElement>('.tp-stats-disclosure')?.open, false);
-    assert.match(f.root.querySelector('.tp-stats-extra')!.textContent!, /Открытые дела · мин32/);
     await f.plugin.service.undo();
     assert.equal(
       f.root.querySelectorAll('.tp-time-chart .tp-chart-point:not([data-value="0"])').length,
       1,
     );
-    assert.match(f.root.querySelector('[data-metric=time]')!.textContent!, /32/);
+    assert.match(f.root.querySelector('.tp-total-time')!.textContent!, /32/);
   } finally {
     await f.close();
   }
 });
-test('boards use the same terminal state classes as calendar and disclose project numbers on demand', async () => {
+test('closed board cards keep status and goal cards display progress', async () => {
   const f = await fixture();
   try {
     const p = await f.plugin.service.createNote('project', 'Project chart', {});
     await f.plugin.service.createTask(draft({ project: p.path, status: 'done' }));
-    click(f.root.querySelector('[data-tab=kanban]'));
+    f.view.navigate('kanban');
     assert.equal(f.root.querySelector('.tp-board-card')?.classList.contains('tp-done'), true);
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelectorAll('.tp-project-chart-row').length, 1);
-    assert.equal(f.root.querySelector<HTMLDetailsElement>('.tp-project-details')?.open, false);
-    assert.equal(f.root.querySelector('.tp-project-chart-row strong')?.textContent, '100%');
-    f.root.querySelector<HTMLDetailsElement>('.tp-project-details')!.open = true;
-    await tick();
-    click(f.root.querySelector('[data-period="7"]'));
-    assert.equal(f.root.querySelector<HTMLDetailsElement>('.tp-project-details')?.open, true);
+    f.view.navigate('projects');
+    const goalProgress = f.root.querySelector('.tp-goal-progress');
+    assert.equal(goalProgress?.getAttribute('aria-valuenow'), '1');
+    assert.equal(goalProgress?.getAttribute('aria-valuemax'), '1');
   } finally {
     await f.close();
   }
@@ -1555,18 +1469,21 @@ test('task context is available in lists, calendar details and boards; overdue r
       draft({ title: 'Closed task', project: project.path, scheduled: yesterday, status: 'done' }),
     );
     for (const tab of ['today', 'calendar', 'kanban']) {
-      click(f.root.querySelector(`[data-tab=${tab}]`));
+      f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
       const card = [...f.root.querySelectorAll<HTMLElement>('.tp-task, .tp-board-card')].find((n) =>
         n.textContent?.includes('Late repeat'),
       )!;
       assert.ok(card);
       if (tab === 'calendar') {
+        click(card.querySelector('.tp-card-menu-toggle'));
         assert.equal(
           card.querySelector('.tp-card-menu .tp-project-label')?.textContent,
           'Work / Launch',
         );
       } else assert.match(card.textContent!, /Work \/ Launch/);
-      assert.match(card.querySelector('.tp-overdue-label')!.textContent!, /Просрочено/);
+      if (tab === 'calendar')
+        assert.match(card.querySelector('.tp-overdue-label')!.textContent!, /Просрочено/);
+      else assert.equal(card.querySelector('.tp-overdue-label'), null);
     }
     click(f.root.querySelector('[data-tab=calendar]'));
     const closed = [...f.root.querySelectorAll<HTMLElement>('.tp-task')].find((n) =>
@@ -1584,44 +1501,7 @@ test('task context is available in lists, calendar details and boards; overdue r
   }
 });
 
-test('navigation groups keep a consistent order in both languages and statistics show compact workflow bars', async () => {
-  const f = await fixture();
-  try {
-    assert.equal(f.root.querySelectorAll('.tp-nav-group').length, 4);
-    const tabs = () =>
-      [...f.root.querySelectorAll<HTMLElement>('[data-tab]')].map((n) => n.dataset.tab);
-    const order = tabs();
-    assert.deepEqual(order, [
-      'inbox',
-      'today',
-      'upcoming',
-      'calendar',
-      'projects',
-      'kanban',
-      'subscriptions',
-      'statistics',
-      'manualTab',
-    ]);
-    await f.plugin.service.createTask(draft());
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelectorAll('.tp-workflow-stat').length, 5);
-    assert.equal(
-      f.root.querySelectorAll(
-        '.tp-workflow-track, .tp-project-chart-track, .tp-project-progress-bar',
-      ).length,
-      5,
-    );
-    f.plugin.settings.language = 'en';
-    click(f.root.querySelector('[data-tab=manualTab]'));
-    assert.deepEqual(tabs(), order);
-    assert.equal(f.root.querySelector('[data-tab=upcoming]')?.textContent, 'Upcoming');
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-manual')?.lang, 'en');
-  } finally {
-    await f.close();
-  }
-});
-
-test('meeting, payment and status markers coexist with priority in lists, calendar and boards', async () => {
+test('meeting and status markers coexist with priority in lists, calendar and boards', async () => {
   const f = await fixture();
   try {
     for (const kind of ['meeting', 'payment', 'status'] as const)
@@ -1630,17 +1510,22 @@ test('meeting, payment and status markers coexist with priority in lists, calend
     for (const language of ['ru', 'en']) {
       f.plugin.settings.language = language as 'ru' | 'en';
       for (const tab of ['today', 'calendar', 'kanban']) {
-        click(f.root.querySelector(`[data-tab=${tab}]`));
-        for (const kind of ['meeting', 'payment', 'status'] as const) {
+        f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
+        assert.doesNotMatch(f.root.querySelector('.tp-main')!.textContent!, /Marked payment/);
+        for (const kind of ['meeting', 'status'] as const) {
           const card = [...f.root.querySelectorAll<HTMLElement>('.tp-task, .tp-board-card')].find(
             (n) => n.textContent?.includes(`Marked ${kind}`),
           )!;
           const marker = card.querySelector<HTMLElement>('.tp-kind-badge')!;
           assert.equal(marker.dataset.kind, kind);
           assert.equal(marker.getAttribute('aria-label'), words(language)[kind]);
-          assert.equal(card.querySelector('.tp-task-heading .tp-priority')?.textContent, '!');
-          if (kind === 'payment') assert.equal(marker.textContent, '$');
-          else assert.ok(marker.querySelector('svg'));
+          assert.equal(
+            card
+              .querySelector(tab === 'calendar' ? '.tp-calendar-card-rail' : '.tp-task-heading')
+              ?.querySelector('.tp-priority')?.textContent,
+            '!',
+          );
+          assert.ok(marker.querySelector('svg'));
         }
         const plain = [...f.root.querySelectorAll<HTMLElement>('.tp-task, .tp-board-card')].find(
           (n) => n.textContent?.includes('Plain task'),
@@ -1653,114 +1538,65 @@ test('meeting, payment and status markers coexist with priority in lists, calend
   }
 });
 
-test('project bars sit below the chart row and match exact completion totals including empty projects', async () => {
+test('payments inherit their goal area and only appear in the calendar when enabled', async () => {
   const f = await fixture();
   try {
-    const p = await f.plugin.service.createNote('project', 'Project with progress', {});
-    await f.plugin.service.createNote('project', 'Empty project', {});
-    for (const status of ['done', 'todo', 'failed'] as const)
-      await f.plugin.service.createTask(draft({ project: p.path, status }));
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.ok(f.root.querySelector('.tp-dashboard > .tp-project-panel'));
-    const projectRow = [...f.root.querySelectorAll<HTMLElement>('.tp-project-chart-row')].find(
-      (n) => n.textContent?.includes('Project with progress'),
-    )!;
-    assert.equal(
-      projectRow.querySelector<HTMLElement>('.tp-project-chart-track > span')?.style.width,
-      '33%',
-    );
-    assert.match(projectRow.textContent!, /1 \/ 3/);
-    const emptyRow = [...f.root.querySelectorAll<HTMLElement>('.tp-project-chart-row')].find((n) =>
-      n.textContent?.includes('Empty project'),
-    )!;
-    assert.equal(
-      emptyRow.querySelector<HTMLElement>('.tp-project-chart-track > span')?.style.width,
-      '0%',
-    );
-    assert.equal(emptyRow.querySelector('strong')?.textContent, '—');
-    assert.equal(
-      f.root.querySelector<HTMLElement>(
-        '.tp-workflow-stat[data-status=done] .tp-workflow-track > span',
-      )?.style.width,
-      '33.33333333333333%',
-    );
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI period buckets cover every day and both charts fit without scrolling', async () => {
-  const f = await fixture();
-  try {
-    click(f.root.querySelector('[data-tab=statistics]'));
-    for (const days of [7, 30, 90, 365]) {
-      click(f.root.querySelector(`[data-period="${days}"]`));
-      for (const chart of ['.tp-activity-chart', '.tp-time-chart']) {
-        const ticks = f.root.querySelectorAll(`${chart} .tp-day-tick`);
-        const expected = periodBuckets(
-          periodDates(day(), days as 7 | 30 | 90 | 365),
-          days as 7 | 30 | 90 | 365,
-        ).length;
-        assert.equal(ticks.length, expected);
-        assert.equal(
-          (ticks[0] as HTMLElement).dataset.date,
-          calendarPeriod(day(), days as 7 | 30 | 90 | 365).from,
-        );
-        assert.equal(
-          (ticks[ticks.length - 1] as HTMLElement).dataset.through,
-          calendarPeriod(day(), days as 7 | 30 | 90 | 365).to,
-        );
-      }
-    }
-    assert.equal(f.root.querySelector('[data-period="365"]')?.textContent, 'Год');
-    assert.equal(f.root.querySelector('[data-period="30"]')?.textContent, 'Месяц');
-  } finally {
-    await f.close();
-  }
-});
-test('UI payment fields follow task type, preserve unrelated work and enter expenses through the same note', async () => {
-  const f = await fixture();
-  try {
-    click(f.root.querySelector('[data-tab=subscriptions]'));
-    assert.equal(f.root.querySelector('[data-tab=subscriptions]')?.textContent, 'Расходы');
-    click(byText(f.root, 'Добавить расход'));
+    f.plugin.settings.expenseCurrency = 'EUR';
+    const area = await f.plugin.service.createNote('area', 'Travel', {});
+    const goal = await f.plugin.service.createNote('project', 'Trip', { area: area.path });
+    f.view.navigate('today');
+    click(byText(f.root, words('ru').add));
+    const taskForm = document.querySelector<HTMLElement>('.tp-modal')!;
+    const kind = taskForm.querySelector('select option[value=meeting]')!.parentElement!;
+    assert.equal(kind.querySelector('option[value=payment]'), null);
+    click(byText(taskForm, words('ru').cancel));
+    f.view.navigate('payments');
+    click(byText(f.root, words('ru').addPayment));
     const modal = document.querySelector<HTMLElement>('.tp-modal')!;
+    assert.ok(modal.querySelector('.tp-payment-form'));
     modal.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Team lunch';
-    modal.querySelector<HTMLInputElement>('[data-field=amount]')!.value = '75';
-    const currency = [...modal.querySelectorAll<HTMLInputElement>('input[type=text]')].find(
-      (n) => n.pattern === '[A-Za-z]{3}',
-    )!;
-    currency.value = 'EUR';
-    const status = [...modal.querySelectorAll('select')].find(
-      (n) => n.options[0]?.value === 'backlog',
-    )!;
-    change(status, 'todo');
+    modal.querySelector<HTMLInputElement>('input[type=number]')!.value = '75';
+    const [goalSelect, areaSelect] = modal.querySelectorAll('select');
+    assert.equal(areaSelect!.disabled, false);
+    change(areaSelect!, area.path);
+    change(goalSelect!, goal.path);
+    assert.equal(areaSelect!.disabled, true);
+    assert.equal(areaSelect!.closest<HTMLElement>('.tp-field')!.hidden, true);
     submit(modal.querySelector('form')!);
     await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks.length, 1);
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.amount, 75);
-    assert.match(f.root.querySelector('.tp-task')!.textContent!, /75,00 EUR/);
-    click(f.root.querySelector('.tp-check'));
-    await tick();
-    assert.equal(f.root.querySelectorAll('.tp-expense-record').length, 1);
-    click(f.root.querySelector('[data-tab=statistics]'));
-    assert.equal(f.root.querySelector('[data-metric=tasks] strong')?.textContent, '0');
+    const [payment] = f.plugin.repo.snapshot().tasks;
+    assert.equal(payment?.amount, 75);
+    assert.equal(payment?.currency, 'EUR');
+    assert.equal(payment?.expenseArea ?? '', '');
+    assert.equal(payment?.project, goal.path);
+    assert.match(
+      f.root.querySelector('.tp-expense-history')!.textContent!,
+      /Team lunch.*75,00 EUR/,
+    );
+    for (const tab of ['today', 'calendar', 'projects'] as const) {
+      f.view.navigate(tab);
+      if (tab === 'projects') {
+        click(f.root.querySelector('.tp-project-summary'));
+        await tick();
+      }
+      assert.doesNotMatch(f.root.querySelector('.tp-main')!.textContent!, /Team lunch/);
+      if (tab === 'calendar') {
+        setCalendarCheck(f.root, '[data-calendar-payments]', true);
+        assert.equal(f.root.querySelectorAll('.tp-calendar-expense').length, 1);
+        assert.match(f.root.querySelector('.tp-calendar-expense')!.textContent!, /Team lunch/);
+        click(f.root.querySelector('[data-calendar-view=agenda]'));
+        assert.equal(f.root.querySelectorAll('.tp-calendar-agenda .tp-calendar-expense').length, 1);
+        setCalendarCheck(f.root, '[data-calendar-payments]', false);
+        assert.equal(f.root.querySelector('.tp-calendar-expense'), null);
+      }
+    }
+    f.view.navigate('statistics');
     click(f.root.querySelector('[data-stats-mode=finance]'));
     assert.match(f.root.querySelector('.tp-finance-metrics')!.textContent!, /75,00 EUR/);
-    click(f.root.querySelector('[data-finance-ledger]'));
-    click(f.root.querySelector('.tp-expense-history button:last-child'));
+    f.view.navigate('payments');
+    click(f.root.querySelector('.tp-expense-history .tp-expense-record button:last-child'));
     await tick();
-    click(f.root.querySelector('[data-tab=statistics]'));
-    click(f.root.querySelector('[data-stats-mode=finance]'));
-    assert.equal(
-      f.root.querySelector('.tp-finance-metrics')?.textContent?.includes('Оплачено'),
-      true,
-    );
-    assert.ok(
-      [...f.root.querySelectorAll<SVGElement>('.tp-finance-chart .tp-chart-point')].every(
-        (n) => n.dataset.value === '0',
-      ),
-    );
+    assert.match(f.root.querySelector('.tp-finance-plan')!.textContent!, /Team lunch/);
     assert.equal(f.plugin.repo.snapshot().tasks[0]?.amount, 75);
   } finally {
     await f.close();
@@ -1781,18 +1617,42 @@ test('UI financial filters isolate department spending and currencies', async ()
         status: 'done',
       }),
     );
-    await f.plugin.service.createTask(
-      draft({ kind: 'payment', title: 'Home', amount: 40, currency: 'EUR', status: 'done' }),
-    );
+    for (const [areaName, amount] of [
+      ['Home', 40],
+      ['Health', 10],
+    ] as const) {
+      const expenseArea = (await f.plugin.service.createNote('area', areaName, {})).path;
+      await f.plugin.service.createTask(
+        draft({
+          kind: 'payment',
+          title: areaName,
+          expenseArea,
+          amount,
+          currency: 'EUR',
+          status: 'done',
+        }),
+      );
+    }
     click(f.root.querySelector('[data-tab=statistics]'));
     click(f.root.querySelector('[data-stats-mode=finance]'));
+
     assert.match(f.root.querySelector('.tp-finance-metrics')!.textContent!, /50,00 USD/);
-    assert.match(f.root.querySelector('.tp-finance-metrics')!.textContent!, /40,00 EUR/);
+    assert.match(f.root.querySelector('.tp-finance-metrics')!.textContent!, /50,00 EUR/);
+    const allocation = [...f.root.querySelectorAll('.tp-cost-allocation')].map(
+      (row) => row.textContent,
+    );
+    assert.deepEqual(allocation, [
+      'Home40,00 EUR',
+      'Health10,00 EUR',
+      'Operations / Office50,00 USD',
+    ]);
     change(f.root.querySelector<HTMLSelectElement>('.tp-filter-panel select')!, area.path);
     assert.equal(f.root.querySelector('.tp-finance-metrics')!.textContent!.includes('EUR'), false);
     assert.match(f.root.querySelector('.tp-cost-allocation')!.textContent!, /Operations \/ Office/);
     click(f.root.querySelector('[data-period="365"]'));
     assert.equal(f.root.querySelectorAll('.tp-finance-chart .tp-day-tick').length, 12);
+    assert.equal(f.root.querySelector('.tp-finance-daily-list'), null);
+    openFinanceDetails(f.root);
     assert.equal(
       f.root.querySelectorAll('.tp-finance-daily-list > div').length,
       periodDates(day(), 365).length,
@@ -1867,7 +1727,6 @@ test('UI calendar hides recurring cards independently and retains load, billing,
       f.view.rebuild();
       click(f.root.querySelector('[data-tab=calendar]'));
       click(f.root.querySelector('[data-calendar-view=day]'));
-      const load = f.root.querySelector('.tp-workload-panel')!.textContent;
       const toggle = () => f.root.querySelector('[data-calendar-hide-recurring]')!;
       assert.equal(
         toggle().parentElement?.textContent,
@@ -1880,7 +1739,6 @@ test('UI calendar hides recurring cards independently and retains load, billing,
         toggle().parentElement?.textContent,
         language === 'ru' ? 'Повторяющиеся' : 'Recurring',
       );
-      assert.equal(f.root.querySelector('.tp-workload-panel')!.textContent, load);
       for (const mode of ['day', 'week', 'month']) {
         click(f.root.querySelector(`[data-calendar-view=${mode}]`));
         const titles = f.root.querySelector('.tp-calendar-grid')!.textContent!;
@@ -1888,7 +1746,7 @@ test('UI calendar hides recurring cards independently and retains load, billing,
         assert.equal(titles.includes('Repeat payment'), false);
         assert.ok(titles.includes('One-off work'));
         assert.ok(titles.includes('One-off done'));
-        assert.ok(titles.includes('Billing stays'));
+        assert.equal(titles.includes('Billing stays'), false);
       }
       click(f.root.querySelector('[data-calendar-hide-done]'));
       assert.equal(
@@ -1929,14 +1787,14 @@ test('UI expense period scopes paid history and planning without changing monthl
         paidOn: addDays(day(), -15),
       }),
     );
-    click(f.root.querySelector('[data-tab=subscriptions]'));
+    f.view.navigate('payments');
     click(f.root.querySelector('[data-period="7"]'));
     assert.ok(f.root.querySelector('.tp-expense-history')!.textContent!.includes('Recent cost'));
     assert.equal(
       f.root.querySelector('.tp-expense-history')!.textContent!.includes('Older cost'),
       false,
     );
-    assert.ok(f.root.querySelector('.tp-finance-plan .tp-period-range'));
+    assert.equal(f.root.querySelectorAll('.tp-main .tp-period-range').length, 1);
     click(f.root.querySelector('[data-period="365"]'));
     assert.ok(f.root.querySelector('.tp-expense-history')!.textContent!.includes('Older cost'));
     click(f.root.querySelector('[data-tab=statistics]'));
@@ -1947,138 +1805,6 @@ test('UI expense period scopes paid history and planning without changing monthl
   }
 });
 
-test('UI reporting shares calendar periods across work, finance and payments with explicit lifetime scope', async () => {
-  const f = await fixture();
-  try {
-    await f.plugin.service.createTask(
-      draft({
-        title: 'Current payment',
-        kind: 'payment',
-        status: 'done',
-        amount: 72.75,
-        currency: 'USD',
-        paidOn: day(),
-      }),
-    );
-    await f.plugin.service.createTask(
-      draft({
-        title: 'Previous year payment',
-        kind: 'payment',
-        status: 'done',
-        amount: 100,
-        currency: 'USD',
-        paidOn: `${Number(day().slice(0, 4)) - 1}-12-31`,
-      }),
-    );
-    await f.plugin.service.createTask(
-      draft({
-        title: 'Euro payment',
-        kind: 'payment',
-        status: 'done',
-        amount: 11,
-        currency: 'EUR',
-        paidOn: day(),
-      }),
-    );
-    await f.plugin.service.createTask(
-      draft({
-        title: 'Free payment',
-        kind: 'payment',
-        status: 'done',
-        amount: 0,
-        currency: 'JPY',
-        paidOn: day(),
-      }),
-    );
-    const notes = JSON.stringify(f.plugin.repo.snapshot());
-    click(f.root.querySelector('[data-tab=statistics]'));
-    click(f.root.querySelector('[data-period="90"]'));
-    assert.equal(f.root.querySelector<HTMLTimeElement>('.tp-header-date')!.dateTime, day());
-    assert.equal(f.root.querySelector('.tp-header-date')!.textContent, formatDate(day()));
-    assert.ok(
-      f.root.querySelector('.tp-header-tools')!.contains(f.root.querySelector('.tp-header-date')),
-    );
-    assert.ok(f.root.querySelector('.tp-stats-overview')!.textContent!.includes('За всё время'));
-    assert.ok(f.root.querySelector('.tp-project-panel')!.textContent!.includes('За всё время'));
-    assert.equal(f.root.querySelectorAll('.tp-periods').length, 1);
-    click(f.root.querySelector('[data-stats-mode=finance]'));
-    assert.equal(f.root.querySelector('[data-period="90"]')!.getAttribute('aria-pressed'), 'true');
-    const chartValues = () =>
-      [...f.root.querySelectorAll<SVGElement>('.tp-finance-chart .tp-chart-point')].map(
-        (n) => n.dataset.value,
-      );
-    const beforeCurrencyChange = chartValues();
-    change(f.root.querySelector<HTMLSelectElement>('[data-finance-currency]')!, 'JPY');
-    assert.deepEqual(chartValues(), beforeCurrencyChange);
-    assert.equal(f.root.querySelector('.tp-finance-activity [data-finance-currency]'), null);
-    assert.ok(
-      [...f.root.querySelectorAll<SVGElement>('[data-currency="JPY"] .tp-chart-point')].every(
-        (n) => n.dataset.value === '0',
-      ),
-    );
-    assert.equal(
-      f.root.querySelector('.tp-finance-activity')!.textContent!.includes(words('ru').financeEmpty),
-      false,
-    );
-    change(f.root.querySelector<HTMLSelectElement>('[data-finance-currency]')!, 'USD');
-    for (const period of [7, 30, 90, 365] as const) {
-      click(f.root.querySelector(`[data-period="${period}"]`));
-      const { from, to } = calendarPeriod(day(), period);
-      assert.equal(
-        f.root.querySelector('.tp-finance > .tp-period-heading .tp-period-range')!.textContent,
-        `${formatDate(from)} — ${formatDate(to)}`,
-      );
-      assert.equal(f.root.querySelectorAll('.tp-finance-chart path.tp-chart-line').length, 3);
-      assert.equal(f.root.querySelectorAll('.tp-finance-chart rect').length, 0);
-      for (const [code, amount] of [
-        ['EUR', 11],
-        ['JPY', 0],
-        ['USD', 72.75],
-      ] as const) {
-        const points = [
-          ...f.root.querySelectorAll<SVGElement>(`[data-currency="${code}"] .tp-chart-point`),
-        ];
-        assert.equal(points[0]!.dataset.date, from);
-        assert.equal(points.at(-1)!.dataset.through, to);
-        assert.equal(
-          points.reduce((sum, n) => sum + Number(n.dataset.value), 0),
-          amount,
-        );
-        assert.ok(
-          points.every((n) => n.tabIndex === 0 && n.getAttribute('aria-label')!.includes(code)),
-        );
-        assert.equal(
-          f.root.querySelectorAll(`.tp-finance-daily-values [data-currency="${code}"]`).length,
-          periodDates(day(), period).length,
-        );
-      }
-      assert.equal(
-        f.root.querySelectorAll('.tp-finance-daily-list > div').length,
-        periodDates(day(), period).length,
-      );
-      click(f.root.querySelector('[data-finance-ledger]'));
-      assert.equal(
-        f.root.querySelector('[data-expense-mode=payments]')!.getAttribute('aria-pressed'),
-        'true',
-      );
-      assert.equal(
-        f.root.querySelector('[data-period="' + period + '"]')!.getAttribute('aria-pressed'),
-        'true',
-      );
-      assert.equal(f.root.querySelector('.tp-subscription-summary'), null);
-      assert.equal(
-        f.root.querySelector('.tp-expense-ledger')!.firstElementChild!.className,
-        'tp-finance-plan tp-stats-panel',
-      );
-      click(f.root.querySelector('[data-expenses-analytics]'));
-    }
-    click(f.root.querySelector('[data-stats-mode=business]'));
-    assert.equal(f.root.querySelector('[data-period="365"]')!.getAttribute('aria-pressed'), 'true');
-    assert.equal(JSON.stringify(f.plugin.repo.snapshot()), notes);
-  } finally {
-    await f.close();
-  }
-});
 test('UI Expenses separates payment operations from subscription management in both languages', async () => {
   const f = await fixture();
   try {
@@ -2088,14 +1814,14 @@ test('UI Expenses separates payment operations from subscription management in b
     for (const language of ['ru', 'en'] as const) {
       f.plugin.settings.language = language;
       f.view.rebuild();
-      click(f.root.querySelector('[data-tab=subscriptions]'));
+      f.view.navigate('subscriptions');
       click(f.root.querySelector('[data-expense-mode=payments]'));
       assert.equal(
-        f.root.querySelector('.tp-finance-plan .tp-check')!.getAttribute('aria-label'),
+        f.root.querySelector('.tp-finance-plan .tp-payment-action')!.getAttribute('aria-label'),
         language === 'ru' ? 'Отметить оплату' : 'Record payment',
       );
       assert.ok(f.root.querySelector('.tp-finance-plan'));
-      assert.ok(f.root.querySelector('.tp-expense-history'));
+      assert.equal(f.root.querySelector('.tp-expense-history'), null);
       assert.equal(f.root.querySelector('.tp-subscription-summary'), null);
       click(f.root.querySelector('[data-expense-mode=subscriptions]'));
       assert.equal(
@@ -2103,10 +1829,18 @@ test('UI Expenses separates payment operations from subscription management in b
         f.root.querySelector('[data-expense-mode=subscriptions]'),
       );
       assert.ok(f.root.querySelector('.tp-subscription-summary'));
+      const workspace = f.root.querySelector('.tp-expenses-workspace')!;
+      assert.ok(workspace.contains(f.root.querySelector('.tp-subscription-summary')));
+      assert.equal(
+        f.root.querySelector('.tp-finance-actions .mod-cta')?.textContent,
+        words(language).addSubscription,
+      );
       assert.equal(f.root.querySelector('.tp-expense-history'), null);
       assert.equal(f.root.querySelector('.tp-finance-plan'), null);
-      assert.equal(f.root.querySelector('.tp-periods'), null);
-      click(byText(f.root, language === 'ru' ? 'Добавить расход' : 'Add expense'));
+      assert.equal(f.root.querySelectorAll('.tp-periods').length, 0);
+      assert.equal(f.root.querySelectorAll('.tp-finance-actions button').length, 1);
+      click(f.root.querySelector('[data-expense-mode=payments]'));
+      click(byText(f.root, words(language).addPayment));
       assert.equal(
         f.root.querySelector('[data-expense-mode=payments]')!.getAttribute('aria-pressed'),
         'true',
@@ -2117,7 +1851,8 @@ test('UI Expenses separates payment operations from subscription management in b
           language === 'ru' ? 'Отмена' : 'Cancel',
         ),
       );
-      click(byText(f.root, language === 'ru' ? 'Добавить подписку' : 'Add subscription'));
+      click(f.root.querySelector('[data-expense-mode=subscriptions]'));
+      click(byText(f.root, words(language).addSubscription));
       assert.equal(
         f.root.querySelector('[data-expense-mode=subscriptions]')!.getAttribute('aria-pressed'),
         'true',
@@ -2133,13 +1868,58 @@ test('UI Expenses separates payment operations from subscription management in b
     await f.close();
   }
 });
+test('payments outside the current year remain accessible and editable', async () => {
+  const f = await fixture();
+  try {
+    const { from, to } = calendarPeriod(day(), 365);
+    const past = addDays(from, -1);
+    const future = addDays(to, 1);
+    await f.plugin.service.createTask(
+      draft({
+        title: 'Archived receipt',
+        kind: 'payment',
+        amount: 25,
+        scheduled: past,
+        paidOn: past,
+        status: 'done',
+      }),
+    );
+    await f.plugin.service.createTask(
+      draft({ title: 'Next year payment', kind: 'payment', amount: 30, scheduled: future }),
+    );
+    f.view.navigate('payments');
+    click(f.root.querySelector('[data-period="365"]'));
+    const archive = () => f.root.querySelector<HTMLDetailsElement>('.tp-payment-issues')!;
+    assert.ok(archive());
+    assert.equal(archive().querySelectorAll('.tp-expense-record').length, 0);
+    archive().open = true;
+    archive().dispatchEvent(new window.Event('toggle'));
+    assert.equal(archive().querySelectorAll('.tp-expense-record').length, 2);
+    click(byText(archive(), 'Archived receipt'));
+    assert.equal(
+      document.querySelector<HTMLInputElement>('.tp-payment-form input')?.value,
+      'Archived receipt',
+    );
+    click(byText(document.querySelector<HTMLElement>('.tp-payment-form')!, words('ru').cancel));
+    click(f.root.querySelector('[data-period="30"]'));
+    assert.equal(archive().open, true);
+    click(byText(archive(), 'Next year payment'));
+    assert.equal(
+      document.querySelector<HTMLInputElement>('.tp-payment-form input')?.value,
+      'Next year payment',
+    );
+  } finally {
+    await f.close();
+  }
+});
 test('UI explanations are confined to the bilingual guide and all expense ranges use the selected calendar period', async () => {
   const f = await fixture();
   try {
-    const w = words('ru');
-    for (const tab of ['statistics', 'subscriptions']) {
-      click(f.root.querySelector(`[data-tab=${tab}]`));
-      if (tab === 'statistics') click(f.root.querySelector('[data-stats-mode=finance]'));
+    for (const tab of ['statistics']) {
+      f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
+      if (tab === 'statistics') {
+        click(f.root.querySelector('[data-stats-mode=finance]'));
+      }
       for (const period of [7, 30, 90, 365] as const) {
         click(f.root.querySelector(`[data-period="${period}"]`));
         const { from, to } = calendarPeriod(day(), period);
@@ -2147,27 +1927,31 @@ test('UI explanations are confined to the bilingual guide and all expense ranges
         const panels = f.root.querySelectorAll(
           '.tp-finance-metrics .tp-metric, .tp-expense-history, .tp-finance-plan, .tp-finance-forecast',
         );
-        assert.ok(panels.length >= 2);
+        assert.equal(panels.length, tab === 'statistics' ? 2 : 0);
         if (tab === 'statistics') {
           assert.equal(f.root.querySelector('.tp-expense-history'), null);
           assert.equal(f.root.querySelector('.tp-finance-plan'), null);
         } else assert.equal(f.root.querySelector('.tp-finance-metrics'), null);
-        for (const panel of panels) assert.ok(panel.textContent!.includes(range));
-        assert.equal(f.root.textContent!.includes(w.expensesHelp), false);
-        assert.equal(f.root.textContent!.includes(w.periodRangeHelp), false);
-        assert.equal(f.root.textContent!.includes(w.subscriptionCatalogHelp), false);
+        assert.equal(
+          f.root.querySelector('.tp-period-context .tp-period-range')?.textContent,
+          range,
+        );
+        for (const panel of panels) assert.equal(panel.textContent!.includes(range), false);
       }
     }
-    click(f.root.querySelector('[data-tab=manualTab]'));
+    f.view.navigate('manualTab');
     const guide = () => f.root.querySelector('.tp-manual')!.textContent!;
     assert.match(guide(), /текущие календарные периоды/);
     assert.match(guide(), /фактические даты оплаты/);
-    assert.match(guide(), /отменённые подписки и записи без даты в прогноз не входят/);
+    assert.match(
+      guide(),
+      /Отменённые подписки и подписки без даты исключены из предстоящих платежей/,
+    );
     f.plugin.settings.language = 'en';
     f.view.rebuild();
     assert.match(guide(), /current calendar period/);
     assert.match(guide(), /actual payment dates/);
-    assert.match(guide(), /cancelled or undated subscriptions have no calendar forecast/);
+    assert.match(guide(), /Cancelled or undated subscriptions are excluded from upcoming payments/);
   } finally {
     await f.close();
   }
@@ -2192,7 +1976,7 @@ test('UI late completion keeps September work out of the current October totals 
       f.root.querySelectorAll('.tp-time-chart .tp-chart-point:not([data-value="0"])').length,
       0,
     );
-    assert.match(f.root.querySelector('[data-metric=time]')!.textContent!, /25/);
+    assert.match(f.root.querySelector('.tp-total-time')!.textContent!, /0/);
     click(f.root.querySelector('[data-period="365"]'));
     assert.equal(
       f.root.querySelectorAll('.tp-activity-chart .tp-chart-point:not([data-value="0"])').length,
@@ -2202,7 +1986,7 @@ test('UI late completion keeps September work out of the current October totals 
     await f.close();
   }
 });
-test('UI project pickers sort by area then project for task, quick entry, filters and subscriptions', async () => {
+test('UI project pickers sort by area then project for tasks, filters and subscriptions', async () => {
   const f = await fixture();
   try {
     const z = await f.plugin.service.createNote('area', 'Я', {});
@@ -2217,7 +2001,6 @@ test('UI project pickers sort by area then project for task, quick entry, filter
       )!;
     const labels = (select: HTMLSelectElement) =>
       [...select.options].slice(1).map((o) => o.textContent);
-    assert.deepEqual(labels(projectSelect(f.root.querySelector('.tp-quick')!)), expected);
     assert.deepEqual(labels(projectSelect(f.root.querySelector('.tp-filter-panel')!)), expected);
     const taskModal = new TaskModal(f.plugin);
     taskModal.open();
@@ -2249,7 +2032,7 @@ test('UI twenty distant tasks appear on work dates and deadlines without disclos
     f.view.rebuild();
     const cell = () => f.root.querySelector(`[data-day="${due}"]`)!;
     assert.equal(cell().querySelectorAll('.tp-calendar-deadline').length, 20);
-    assert.ok(cell().querySelector('.tp-calendar-deadline.tp-lane-entry'));
+    assert.ok(cell().querySelector('.tp-calendar-deadline[data-calendar-range]'));
     click(cell().querySelector('.tp-check'));
     await tick();
     click(f.root.querySelector('[data-calendar-hide-done]'));
@@ -2280,6 +2063,7 @@ test('UI bottom-of-day ranges retain full labels, priority, kind, dates and note
     const band = f.root.querySelector<HTMLElement>('.tp-calendar-deadline')!;
     assert.ok(band.querySelector('.tp-kind-badge[data-kind=status]'));
     assert.ok(band.querySelector('.tp-priority'));
+    click(band.querySelector('.tp-card-menu-toggle'));
     assert.equal(
       band.querySelector('.tp-card-menu .tp-project-label')?.textContent,
       'Work / Playbooks',
@@ -2295,7 +2079,7 @@ test('UI bottom-of-day ranges retain full labels, priority, kind, dates and note
   }
 });
 
-test('UI calendar views expose day/week/month and the estimate remains distinct from actual minutes', async () => {
+test('UI calendar views expose day/week/month and hide legacy estimates', async () => {
   const f = await fixture();
   try {
     await f.plugin.service.createTask(
@@ -2311,17 +2095,11 @@ test('UI calendar views expose day/week/month and the estimate remains distinct 
     click(f.root.querySelector('[data-calendar-view=day]'));
     assert.equal(f.root.querySelectorAll('.tp-day').length, 1);
     assert.equal(f.root.querySelector('.tp-day-load'), null);
-    assert.equal(
-      f.root.querySelector<HTMLElement>('.tp-workload-panel')?.dataset.plannedMinutes,
-      '30',
-    );
-    assert.match(f.root.querySelector('.tp-workload-panel')!.textContent!, /Доступно на день: 8 ч/);
-    assert.equal(f.root.querySelector('.tp-planned-minutes')?.textContent, 'Оценка: 1 ч 30 мин');
+    assert.equal(f.root.querySelector('.tp-workload-panel'), null);
+    click(f.root.querySelector('.tp-card-menu-toggle'));
+    assert.equal(f.root.querySelector('.tp-planned-minutes'), null);
     click(f.root.querySelector('.tp-task-title'));
-    assert.equal(
-      document.querySelector<HTMLInputElement>('[data-field=plannedMinutes]')!.value,
-      '90',
-    );
+    assert.equal(document.querySelector('[data-field=plannedMinutes]'), null);
     assert.equal(document.querySelector<HTMLInputElement>('[data-field=minutes]')!.value, '0');
   } finally {
     await f.close();
@@ -2337,8 +2115,9 @@ test('UI task forms disclose work-day controls and preserve saved dates in both 
       create.open();
       assert.ok(create.contentEl.querySelector('.tp-work-dates'));
       assert.equal(
-        create.contentEl.querySelector<HTMLDetailsElement>('[data-section=planning]')?.open,
-        false,
+        create.contentEl.querySelector('[data-section=planning]')?.closest('details') ===
+          create.contentEl.querySelector('[data-section=options]'),
+        true,
       );
       assert.equal(
         create.contentEl.querySelector('.tp-work-date-add')?.getAttribute('aria-label'),
@@ -2379,7 +2158,7 @@ test('UI task forms disclose work-day controls and preserve saved dates in both 
         true,
       );
       edit.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Edited plan';
-      edit.contentEl.querySelector<HTMLInputElement>('[data-field=plannedMinutes]')!.value = '120';
+      assert.equal(edit.contentEl.querySelector('[data-field=plannedMinutes]'), null);
       submit(edit.contentEl.querySelector('form')!);
       await tick();
       const saved = f.plugin.repo.snapshot().tasks.find((t) => t.path === file.path)!;
@@ -2388,7 +2167,7 @@ test('UI task forms disclose work-day controls and preserve saved dates in both 
       assert.equal(saved.scheduled, task.scheduled);
       assert.equal(saved.due, task.due);
       assert.equal(saved.minutes, 11);
-      assert.equal(saved.plannedMinutes, 120);
+      assert.equal(saved.plannedMinutes, 91);
       const text = await f.app.vault.read(file);
       assert.match(text, /customExample: Keep this/);
       assert.match(text, /Keep note body\./);
@@ -2402,101 +2181,6 @@ test('UI task forms disclose work-day controls and preserve saved dates in both 
     }
   }
 });
-test('UI financial budgets can be configured by project and do not duplicate payment ledger', async () => {
-  const f = await fixture();
-  try {
-    const area = await f.plugin.service.createNote('area', 'Department', {
-      monthlyBudget: 1000,
-      budgetCurrency: 'USD',
-    });
-    const project = await f.plugin.service.createNote('project', 'Project', {
-      area: area.path,
-      monthlyBudget: 100,
-      budgetCurrency: 'USD',
-    });
-    await f.plugin.service.createTask(
-      draft({
-        kind: 'payment',
-        project: project.path,
-        status: 'done',
-        amount: 30,
-        currency: 'USD',
-      }),
-    );
-    click(f.root.querySelector('[data-tab=statistics]'));
-    click(f.root.querySelector('[data-stats-mode=finance]'));
-    assert.equal(f.root.querySelectorAll('.tp-budget-card').length, 2);
-    assert.ok(
-      f.root
-        .querySelector(`.tp-budget-card[data-path="${project.path}"]`)!
-        .textContent!.includes('70'),
-    );
-    change(
-      f.root.querySelector<HTMLSelectElement>('[data-budget-configure]')!,
-      'project:' + project.path,
-    );
-    document.querySelector<HTMLInputElement>('[data-field=monthlyBudget]')!.value = '200';
-    submit(document.querySelector('.tp-modal form')!);
-    await tick();
-    assert.equal(f.plugin.repo.snapshot().projects[0]!.monthlyBudget, 200);
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI workload distinguishes unknown estimates from zero and never multiplies capacity into month totals', async () => {
-  const f = await fixture();
-  try {
-    await f.plugin.service.createTask(
-      draft({ title: 'Unknown effort', workDates: [addDays(day(), 1)], due: addDays(day(), 2) }),
-    );
-    click(f.root.querySelector('[data-tab=calendar]'));
-    let panel = f.root.querySelector<HTMLElement>('.tp-workload-panel')!;
-    assert.equal(panel.dataset.unestimatedTasks, '1');
-    assert.match(panel.textContent!, /Время не оценено/);
-    assert.equal(panel.querySelector('progress'), null);
-    assert.ok(!panel.textContent!.includes('14880'));
-    assert.ok(!panel.textContent!.includes('Доступно на день'));
-    await f.plugin.service.createTask(draft({ title: 'Estimated effort', plannedMinutes: 600 }));
-    await tick();
-    panel = f.root.querySelector<HTMLElement>('.tp-workload-panel')!;
-    assert.match(panel.textContent!, /В плане: 10 ч/);
-    assert.match(panel.textContent!, /Дней с перегрузкой: 1/);
-    click(f.root.querySelector('[data-calendar-view=day]'));
-    panel = f.root.querySelector<HTMLElement>('.tp-workload-panel')!;
-    assert.match(panel.textContent!, /Доступно на день: 8 ч/);
-    assert.ok(panel.querySelector('progress.tp-load-over'));
-    f.plugin.settings.language = 'en';
-    f.view.rebuild();
-    assert.match(
-      f.root.querySelector('.tp-workload-panel')!.textContent!,
-      /Available for the day: 8 h/,
-    );
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI calendar load uses hours and minutes alongside date and retains unknown-estimate count', async () => {
-  const f = await fixture();
-  try {
-    await f.plugin.service.createTask(draft({ title: 'Measured', plannedMinutes: 115 }));
-    await f.plugin.service.createTask(draft({ title: 'Unknown', plannedMinutes: undefined }));
-    click(f.root.querySelector('[data-tab=calendar]'));
-    const heading = f.root.querySelector<HTMLElement>(`[data-day="${day()}"] .tp-day-heading`)!;
-    assert.ok(heading.querySelector('.tp-day-number'));
-    assert.equal(heading.querySelector('.tp-day-duration')?.textContent, '1 ч 55 мин');
-    assert.equal(heading.querySelector('.tp-day-capacity')?.textContent, 'Доступно на день: 8 ч');
-    assert.equal(heading.querySelector('[role=meter]')?.getAttribute('aria-valuenow'), '115');
-    const unknown = heading.querySelector<HTMLElement>('.tp-day-unestimated')!;
-    assert.match(unknown.textContent!, /^Без оценки: \d+$/);
-    assert.match(unknown.getAttribute('aria-label')!, /Без оценки/);
-    assert.equal(heading.parentElement?.classList.contains('tp-day'), true);
-  } finally {
-    await f.close();
-  }
-});
-
 test('calendar date jump rejects impossible dates, accepts leap day and never writes task notes', async () => {
   const f = await fixture();
   try {
@@ -2515,62 +2199,6 @@ test('calendar date jump rejects impossible dates, accepts leap day and never wr
     submit(form);
     assert.equal(chosen, '2028-02-29');
     assert.equal(f.plugin.repo.snapshot().tasks.length, 0);
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI menu toggle keeps drafts, language labels and Guide access while persisting only view preferences', async () => {
-  const f = await fixture();
-  try {
-    const { uiState: _state, ...otherSettings } = f.plugin.settings;
-    const settings = JSON.stringify(otherSettings);
-    const toggle = () => f.root.querySelector<HTMLButtonElement>('[data-menu-toggle]')!;
-    const title = f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!;
-    title.value = 'Draft stays while toggling';
-    assert.equal(toggle().getAttribute('aria-expanded'), 'true');
-    assert.equal(toggle().getAttribute('aria-label'), words('ru').collapseMenu);
-    const sidebar = () => f.root.querySelector<HTMLElement>('.tp-sidebar')!;
-    assert.equal(toggle().closest('.tp-sidebar'), sidebar());
-    assert.equal(f.root.querySelectorAll('[data-menu-toggle]').length, 1);
-    assert.equal(
-      toggle().getAttribute('aria-controls'),
-      `${sidebar().id}-navigation ${sidebar().id}-actions`,
-    );
-    toggle().focus();
-    click(toggle());
-    assert.equal(sidebar().querySelector<HTMLElement>('.tp-nav')!.hidden, true);
-    assert.equal(f.dom.window.document.activeElement, toggle());
-    assert.equal(sidebar().hidden, true);
-    assert.equal(toggle().closest('.tp-header'), f.root.querySelector('.tp-header'));
-    assert.equal(toggle().closest('.tp-sidebar'), null);
-    assert.equal(toggle().getAttribute('aria-expanded'), 'false');
-    assert.equal(toggle().querySelectorAll('svg').length, 1);
-    assert.equal(toggle().getAttribute('aria-label'), words('ru').expandMenu);
-    assert.equal(title.value, 'Draft stays while toggling');
-    f.view.rebuild();
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-nav')!.hidden, true);
-    assert.equal(
-      f.root.querySelector<HTMLInputElement>('.tp-quick input[type=text]')!.value,
-      title.value,
-    );
-    click(toggle());
-    assert.equal(sidebar().hidden, false);
-    assert.equal(toggle().closest('.tp-sidebar'), sidebar());
-    click(f.root.querySelector('[data-tab=manualTab]'));
-    click(toggle());
-    assert.equal(toggle().closest('[hidden]'), null);
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-header-tools')!.hidden, true);
-    assert.equal(f.root.querySelector<HTMLElement>('.tp-nav')!.hidden, true);
-    const { uiState, ...remainingSettings } = f.plugin.settings;
-    assert.equal(JSON.stringify(remainingSettings), settings);
-    assert.equal(uiState?.sidebarCollapsed, true);
-    assert.equal(uiState?.tab, 'manualTab');
-    f.plugin.settings.language = 'en';
-    f.view.rebuild();
-    assert.equal(toggle().getAttribute('aria-label'), words('en').expandMenu);
-    click(toggle());
-    assert.equal(toggle().getAttribute('aria-label'), words('en').collapseMenu);
   } finally {
     await f.close();
   }
@@ -2611,10 +2239,7 @@ test('UI description uses a translated document icon without a button and litera
       assert.equal(indicator.parentElement?.className, 'tp-task-heading');
       assert.ok(indicator.parentElement?.querySelector('.tp-kind-badge'));
       assert.ok(indicator.parentElement?.querySelector('.tp-priority'));
-      assert.equal(
-        f.root.querySelector('.tp-planned-minutes')?.textContent,
-        language === 'ru' ? 'Оценка: 3 ч' : 'Estimate: 3 h',
-      );
+      assert.equal(f.root.querySelector('.tp-planned-minutes'), null);
       assert.equal(indicator.title, words(language).description);
       assert.equal(indicator.querySelectorAll('svg').length, 1);
       assert.equal(f.root.querySelector('.tp-description-button'), null);
@@ -2627,59 +2252,6 @@ test('UI description uses a translated document icon without a button and litera
       );
       click(byText(document.querySelector('.tp-modal')!, words(language).cancel));
     }
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI line statistics retain zero dates, separate units and use independent series heights', async () => {
-  const f = await fixture();
-  try {
-    for (const language of ['ru', 'en'] as const) {
-      f.plugin.settings.language = language;
-      f.view.rebuild();
-      click(f.root.querySelector('[data-tab=statistics]'));
-      for (const period of [7, 30, 90, 365]) {
-        click(f.root.querySelector(`[data-period="${period}"]`));
-        const total = f.root.querySelector('.tp-activity-totals')!;
-        assert.equal(total.tagName, 'DL');
-        assert.equal(total.querySelectorAll(':scope > div > dt').length, 3);
-        assert.equal(total.querySelectorAll(':scope > div > dd').length, 3);
-        const expected = periodBuckets(
-          periodDates(day(), period as 7 | 30 | 90 | 365),
-          period as 7 | 30 | 90 | 365,
-        ).length;
-        assert.equal(f.root.querySelectorAll('.tp-activity-chart').length, 1);
-        assert.equal(f.root.querySelectorAll('.tp-activity-chart path.tp-chart-line').length, 2);
-        assert.equal(
-          f.root.querySelectorAll('.tp-activity-chart .tp-chart-point').length,
-          expected * 2,
-        );
-        assert.equal(f.root.querySelectorAll('.tp-time-chart .tp-chart-point').length, expected);
-        assert.equal(f.root.querySelectorAll('.tp-time-chart path.tp-chart-line').length, 1);
-      }
-    }
-    const { fitChart } = await import('../src/ui/dashboard');
-    const chart = document.createElement('div');
-    f.root.append(chart);
-    fitChart(
-      chart,
-      [{ start: 0, end: 1, from: day(), to: day(), values: [3, 3], title: 'Three of each' }],
-      ['tp-chart-done', 'tp-chart-failed'],
-      'tp-activity-chart',
-      'Test',
-      'dmy',
-      'en-US',
-      'line',
-    );
-    assert.deepEqual(
-      [...chart.querySelectorAll('.tp-chart-point')].map((p) => p.getAttribute('cy')),
-      ['57.5', '57.5'],
-    );
-    assert.equal(
-      chart.querySelector('.tp-chart-point')!.getAttribute('aria-label'),
-      'Three of each',
-    );
   } finally {
     await f.close();
   }
@@ -2738,17 +2310,18 @@ test('UI completed work shows plan and recorded spent time in lists, calendar an
       f.plugin.settings.language = language;
       f.view.rebuild();
       for (const tab of ['today', 'calendar', 'kanban']) {
-        click(f.root.querySelector(`[data-tab=${tab}]`));
-        if (tab === 'calendar') click(f.root.querySelector('[data-calendar-view=day]'));
+        f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
+        if (tab === 'today') click(f.root.querySelector('[data-today-mode=list]'));
+        if (tab === 'calendar') {
+          click(f.root.querySelector('[data-calendar-view=day]'));
+          setCalendarCheck(f.root, '[data-calendar-details]', true);
+        }
         const selectCard = (path: string) =>
           [...f.root.querySelectorAll<HTMLElement>('.tp-task,.tp-board-card')].find(
             (n) => n.dataset.path === path,
           )!;
         const card = selectCard(both.path);
-        assert.equal(
-          card.querySelector('.tp-planned-minutes')?.textContent,
-          language === 'ru' ? 'План: 3 ч' : 'Plan: 3 h',
-        );
+        assert.equal(card.querySelector('.tp-planned-minutes'), null);
         assert.equal(
           card.querySelector('.tp-actual-minutes')?.textContent,
           language === 'ru' ? 'Потрачено: 2 ч 15 мин' : 'Spent: 2 h 15 min',
@@ -2768,17 +2341,18 @@ test('UI completed work shows plan and recorded spent time in lists, calendar an
     const task = f.plugin.repo.snapshot().tasks.find((t) => t.path === both.path)!;
     await f.plugin.service.status(taskItem(task, day()), 'todo');
     click(f.root.querySelector('[data-tab=today]'));
+    click(f.root.querySelector('[data-today-mode=list]'));
     const open = [...f.root.querySelectorAll<HTMLElement>('.tp-task')].find(
       (n) => n.dataset.path === both.path,
     )!;
-    assert.equal(open.querySelector('.tp-planned-minutes')?.textContent, 'Estimate: 3 h');
+    assert.equal(open.querySelector('.tp-planned-minutes'), null);
     assert.equal(f.plugin.repo.snapshot().tasks.find((t) => t.path === both.path)?.minutes, 135);
   } finally {
     await f.close();
   }
 });
 
-test('UI finance shows every currency with independent scales, daily values and planned-only empty states', async () => {
+test('UI finance charts and details show paid currencies separately from forecasts', async () => {
   const f = await fixture();
   try {
     for (const [code, amount, status] of [
@@ -2805,11 +2379,12 @@ test('UI finance shows every currency with independent scales, daily values and 
       f.view.rebuild();
       click(f.root.querySelector('[data-tab=statistics]'));
       click(f.root.querySelector('[data-stats-mode=finance]'));
+
       assert.deepEqual(
         [...f.root.querySelectorAll<HTMLElement>('.tp-finance-currency')].map(
           (n) => n.dataset.currency,
         ),
-        ['AMD', 'CAD', 'JPY', 'USD'],
+        ['AMD', 'JPY', 'USD'],
       );
       const peaks: number[] = [];
       for (const [code, amount] of [
@@ -2825,53 +2400,50 @@ test('UI finance shows every currency with independent scales, daily values and 
         peaks.push(
           Number(points.find((n) => Number(n.dataset.value) === amount)!.getAttribute('cy')),
         );
-        assert.ok(lane.querySelector('h3')!.textContent === code);
+        assert.ok(lane.querySelector('strong')!.textContent!.endsWith(code));
       }
       assert.equal(peaks[0], peaks[1], 'Each currency uses its own monetary scale');
-      assert.equal(
-        f.root
-          .querySelector('[data-currency="CAD"]')!
-          .textContent!.includes(words(language).financeEmpty),
-        true,
-      );
+      assert.match(f.root.querySelector('[data-metric="forecast"]')!.textContent!, /CAD/);
       assert.equal(
         f.root
           .querySelector('[data-currency="JPY"]')!
           .textContent!.includes(words(language).financeEmpty),
         false,
       );
+      openFinanceDetails(f.root);
       const current = [...f.root.querySelectorAll('.tp-finance-daily-list > div')].find(
         (n) => n.firstElementChild!.textContent === formatDate(day()),
       )!;
-      assert.equal(current.querySelectorAll('strong[data-currency]').length, 4);
+      assert.equal(current.querySelectorAll('strong[data-currency]').length, 3);
       assert.ok(current.querySelector('[data-currency="AMD"]')!.textContent!.includes('AMD'));
       const paths = [...f.root.querySelectorAll('.tp-finance-chart path')].map((n) =>
         n.getAttribute('d'),
       );
-      change(f.root.querySelector<HTMLSelectElement>('[data-finance-currency]')!, 'USD');
       assert.deepEqual(
         [...f.root.querySelectorAll('.tp-finance-chart path')].map((n) => n.getAttribute('d')),
         paths,
       );
       {
-        const search = f.root.querySelector<HTMLInputElement>('.tp-filters input[type=search]')!;
+        const search = f.root.querySelector<HTMLInputElement>(
+          '.tp-filter-panel input[type=search]',
+        )!;
         search.value = 'Currency USD';
         search.dispatchEvent(new window.Event('input', { bubbles: true }));
       }
       assert.equal(f.root.querySelectorAll('.tp-finance-currency').length, 1);
       {
-        const search = f.root.querySelector<HTMLInputElement>('.tp-filters input[type=search]')!;
+        const search = f.root.querySelector<HTMLInputElement>(
+          '.tp-filter-panel input[type=search]',
+        )!;
         search.value = 'No matching expense';
         search.dispatchEvent(new window.Event('input', { bubbles: true }));
       }
       assert.equal(f.root.querySelectorAll('.tp-finance-chart').length, 0);
-      assert.ok(
-        f.root
-          .querySelector('.tp-finance-activity')!
-          .textContent!.includes(words(language).financeEmpty),
-      );
+      assert.equal(f.root.querySelector('.tp-finance-activity'), null);
       {
-        const search = f.root.querySelector<HTMLInputElement>('.tp-filters input[type=search]')!;
+        const search = f.root.querySelector<HTMLInputElement>(
+          '.tp-filter-panel input[type=search]',
+        )!;
         search.value = '';
         search.dispatchEvent(new window.Event('input', { bubbles: true }));
       }
@@ -2907,7 +2479,7 @@ test('UI board drag highlight respects nodes from the owning window', async () =
   const primaryNode = globalThis.Node;
   try {
     await f.plugin.service.createTask(draft());
-    click(f.root.querySelector('[data-tab=kanban]'));
+    f.view.navigate('kanban');
     const card = f.root.querySelector<HTMLElement>('.tp-board-card')!;
     const column = card.closest<HTMLElement>('.tp-board-column')!;
     const transfer = { setData() {}, effectAllowed: '', dropEffect: '' };
@@ -2929,52 +2501,6 @@ test('UI board drag highlight respects nodes from the owning window', async () =
   }
 });
 
-test('UI Today board excludes old closed work with future deadlines and keeps history in All', async () => {
-  const f = await fixture();
-  try {
-    const yesterday = addDays(day(), -1);
-    const files = await Promise.all([
-      f.plugin.service.createNote('task', 'Old completion', {
-        status: 'done',
-        scheduled: day(),
-        completedDate: yesterday,
-        due: addDays(day(), 60),
-      }),
-      f.plugin.service.createNote('task', 'Legacy completion', {
-        status: 'done',
-        scheduled: yesterday,
-        due: addDays(day(), 60),
-      }),
-      f.plugin.service.createNote('task', 'Legacy failure', {
-        status: 'failed',
-        scheduled: yesterday,
-        due: addDays(day(), 60),
-      }),
-      f.plugin.service.createNote('task', 'Completed today', {
-        status: 'done',
-        scheduled: yesterday,
-        completedDate: day(),
-        due: addDays(day(), 60),
-      }),
-      f.plugin.service.createNote('task', 'Open overdue', {
-        status: 'todo',
-        scheduled: yesterday,
-      }),
-    ]);
-    const original = await Promise.all(files.map((file) => f.app.vault.read(file)));
-    click(f.root.querySelector('[data-tab=kanban]'));
-    change(f.root.querySelector<HTMLSelectElement>('[data-board-scope]')!, 'today');
-    const titles = () =>
-      [...f.root.querySelectorAll('.tp-board-title')].map((n) => n.textContent).sort();
-    assert.deepEqual(titles(), ['Completed today', 'Open overdue']);
-    change(f.root.querySelector<HTMLSelectElement>('[data-board-scope]')!, 'all');
-    assert.equal(titles().length, 5);
-    assert.deepEqual(await Promise.all(files.map((file) => f.app.vault.read(file))), original);
-  } finally {
-    await f.close();
-  }
-});
-
 test('low priority round-trips through the task modal and remains marked across views', async () => {
   const f = await fixture();
   try {
@@ -2991,12 +2517,13 @@ test('low priority round-trips through the task modal and remains marked across 
     assert.equal(task.priority, 'low');
     assert.match(await f.app.vault.read(f.plugin.service.file(task.path)), /priority: low/);
     for (const tab of ['today', 'calendar', 'kanban']) {
-      click(f.root.querySelector(`[data-tab=${tab}]`));
+      f.view.navigate(tab as Parameters<PlannerView['navigate']>[0]);
       const badge = f.root.querySelector('.tp-low-priority .tp-priority')!;
       assert.equal(badge.textContent, '↓');
       assert.equal(badge.getAttribute('aria-label'), 'Низкий приоритет');
     }
     click(f.root.querySelector('[data-tab=today]'));
+    click(f.root.querySelector('[data-today-mode=list]'));
     click(f.root.querySelector('.tp-task-title'));
     modal = document.querySelector('.tp-modal')!;
     const savedPriority = [...modal.querySelectorAll('select')].find((n) =>
@@ -3085,8 +2612,9 @@ test('explicit subscription edit saves every field without changing path or char
       topCharges: { '2026-09-01': { amount: 10, currency: 'USD', paidOn: '2026-09-01' } },
     });
     const before = await f.app.vault.read(file);
-    click(f.root.querySelector('[data-tab=subscriptions]'));
+    f.view.navigate('subscriptions');
     click(byText(f.root, 'Подписки'));
+    click(f.root.querySelector('.tp-subscription-menu summary'));
     click(f.root.querySelector('.tp-subscription-edit'));
     const modal = document.querySelector<HTMLElement>('.tp-modal')!;
     assert.equal(modal.querySelector('h2')?.textContent, 'Редактировать подписку');
@@ -3219,7 +2747,11 @@ test('subscription conflicting field rejects the whole save, leaves the form ope
     await tick();
     assert.equal(await f.app.vault.read(file), before);
     assert.ok(form.isConnected);
-    assert.ok(mock.notices.some((s: string) => s.includes('Подписка изменена вне формы')));
+    assert.match(
+      form.querySelector('[role=alert]')?.textContent || '',
+      /Подписка изменена вне формы/,
+    );
+    assert.ok(!mock.notices.some((s: string) => s.includes('Подписка изменена вне формы')));
     assert.equal(form.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled, false);
   } finally {
     await f.close();
@@ -3367,7 +2899,11 @@ test('choice panel height fitting is bounded and does not recurse through render
       Array.from({ length: 40 }, (_, n) => [String(n), `Item ${n}`]),
       '39',
     );
+    const trigger = native.parentElement!.querySelector('.tp-select-trigger');
+    assert.equal(native.parentElement!.querySelector('.tp-select-panel'), null);
+    click(trigger);
     const panel = native.parentElement!.querySelector<HTMLElement>('.tp-select-panel')!;
+    click(trigger);
     let measurements = 0;
     panel.getBoundingClientRect = () => {
       measurements++;
@@ -3450,21 +2986,21 @@ test('calendar discloses metadata via ellipsis and range marks have no completio
     const row = f.root.querySelector(`[data-day="${day()}"] .tp-task`)!;
     const menu = row.querySelector<HTMLDetailsElement>('.tp-card-menu')!;
     assert.equal(menu.open, false);
-    assert.equal(
-      menu.querySelector('.tp-project-label')?.textContent,
-      'Hidden sphere / Visible project',
-    );
-    assert.ok(row.textContent?.includes('Hidden sphere'));
+    assert.equal(menu.querySelector('.tp-task-meta, .tp-task-actions'), null);
     assert.equal(row.querySelector('.tp-task-body > .tp-task-meta'), null);
     assert.equal(row.querySelector<HTMLElement>('.tp-task-title')?.dataset.scheduledTime, '14:30');
-    assert.equal(menu.querySelector('.tp-appointment-time'), null);
-    assert.ok(menu.querySelector('.tp-planned-minutes'));
-    assert.ok(row.querySelector('.tp-task-heading .tp-kind-badge'));
-    assert.ok(row.querySelector('.tp-task-heading .tp-priority'));
+    assert.ok(row.querySelector('.tp-calendar-card-rail .tp-kind-badge'));
+    assert.ok(row.querySelector('.tp-calendar-card-rail .tp-priority'));
     assert.equal(row.classList.contains('tp-card-expanded'), false);
     menu.open = true;
     await tick();
     assert.equal(row.classList.contains('tp-card-expanded'), true);
+    assert.equal(
+      menu.querySelector('.tp-project-label')?.textContent,
+      'Hidden sphere / Visible project',
+    );
+    assert.equal(menu.querySelector('.tp-appointment-time'), null);
+    assert.equal(menu.querySelector('.tp-planned-minutes'), null);
     menu.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await tick();
     assert.equal(menu.open, false);
@@ -3577,7 +3113,7 @@ test('calendar continuations follow all statuses and Undo; disclosure uses verti
       f.root.querySelector('.tp-card-menu-toggle svg')?.getAttribute('data-icon'),
       'ellipsis-vertical',
     );
-    for (const status of ['done', 'failed', 'in-progress', 'backlog', 'todo'] as const) {
+    for (const status of ['done', 'failed', 'in-progress', 'todo'] as const) {
       await f.plugin.service.status(taskItem(task(), day()), status);
       await tick();
       assert.equal(mark().dataset.status, status);
@@ -3587,7 +3123,7 @@ test('calendar continuations follow all statuses and Undo; disclosure uses verti
     }
     await f.plugin.service.undo();
     await tick();
-    assert.equal(mark().dataset.status, 'backlog');
+    assert.equal(mark().dataset.status, 'in-progress');
   } finally {
     await f.close();
   }
@@ -3638,7 +3174,36 @@ test('optional month overview limits entries after filters, opens the complete d
   }
 });
 
-test('month overview counts project deadlines, continuations, subscription payments and task deadlines together', async () => {
+test('dense calendar days render in batches, reveal the right cards and preserve notes', async () => {
+  const f = await fixture();
+  try {
+    await Promise.all(
+      Array.from({ length: 82 }, (_, index) =>
+        f.plugin.service.createTask(draft({ title: `Dense ${String(index).padStart(2, '0')}` })),
+      ),
+    );
+    await f.plugin.service.createNote('project', 'Dense goal deadline', { due: day() });
+    await tick();
+    const before = JSON.stringify(f.plugin.repo.snapshot());
+    click(f.root.querySelector('[data-tab=calendar]'));
+    const cell = () => f.root.querySelector<HTMLElement>(`[data-day="${day()}"]`)!;
+    const more = () => cell().querySelector<HTMLButtonElement>('[data-calendar-more]');
+    const entries = () => cell().querySelectorAll('.tp-task, .tp-calendar-project');
+    assert.equal(entries().length, 40);
+    assert.match(more()!.textContent!, /43$/);
+    click(more());
+    assert.equal(entries().length, 80);
+    assert.match(more()!.textContent!, /3$/);
+    assert.equal(document.activeElement?.textContent, 'Dense 39');
+    click(more());
+    assert.equal(entries().length, 83);
+    assert.equal(more(), null);
+    assert.equal(JSON.stringify(f.plugin.repo.snapshot()), before);
+  } finally {
+    await f.close();
+  }
+});
+test('month overview counts work cards, goal deadlines and continuations without finance entries', async () => {
   const f = await fixture();
   try {
     await f.plugin.service.createNote('project', 'Overview project', { due: day() });
@@ -3671,13 +3236,12 @@ test('month overview counts project deadlines, continuations, subscription payme
       ).length,
       3,
     );
-    assert.match(cell().querySelector('[data-calendar-more]')!.textContent!, /3/);
-    assert.ok(cell().querySelector('.tp-calendar-billing.tp-overview-hidden'));
+    assert.match(cell().querySelector('[data-calendar-more]')!.textContent!, /2$/);
     click(cell().querySelector('[data-calendar-more]'));
     assert.ok(cell().querySelector('.tp-calendar-project'));
     assert.ok(cell().querySelector('.tp-calendar-continuation'));
     assert.ok(cell().querySelector('.tp-calendar-deadline'));
-    assert.ok(cell().querySelector('.tp-calendar-payment'));
+    assert.equal(cell().querySelector('.tp-calendar-payment'), null);
     assert.equal(cell().querySelector('.tp-overview-hidden'), null);
     assert.equal(JSON.stringify(f.plugin.repo.snapshot()), before);
   } finally {
@@ -3685,7 +3249,7 @@ test('month overview counts project deadlines, continuations, subscription payme
   }
 });
 
-test('calendar appearance expands every task, survives navigation and never writes notes', async () => {
+test('calendar details show context without opening menus and never write notes', async () => {
   const f = await fixture();
   try {
     await f.plugin.service.createTask(draft({ title: 'Appearance task', due: addDays(day(), 2) }));
@@ -3697,23 +3261,28 @@ test('calendar appearance expands every task, survives navigation and never writ
     assert.ok(menus().every((menu) => !menu.open));
     setCalendarCheck(f.root, '[data-calendar-details]', true);
     await tick();
-    assert.ok(menus().every((menu) => menu.open));
+    assert.ok(menus().every((menu) => !menu.open));
     assert.equal(f.root.querySelector<HTMLInputElement>('[data-calendar-details]')?.checked, true);
     assert.ok(f.root.querySelector('.tp-calendar-detailed'));
+    assert.ok(f.root.querySelector('.tp-task-body .tp-deadline-label'));
+    click(menus()[0]!.querySelector('summary'));
+    assert.equal(menus()[0]!.open, true);
+    assert.ok(menus()[0]!.querySelector('.tp-task-actions'));
+    assert.equal(menus()[0]!.querySelector('.tp-task-meta'), null);
     f.root
       .querySelector('.tp-header')!
       .dispatchEvent(new f.dom.window.Event('pointerdown', { bubbles: true }));
     await tick();
-    assert.ok(menus().every((menu) => menu.open));
+    assert.ok(menus().every((menu) => !menu.open));
     for (const mode of ['day', 'week', 'month']) {
       click(f.root.querySelector(`[data-calendar-view=${mode}]`));
       await tick();
-      assert.ok(menus().length > 0 && menus().every((menu) => menu.open));
+      assert.ok(menus().length > 0 && menus().every((menu) => !menu.open));
     }
     click(f.root.querySelector('[data-tab=today]'));
     click(f.root.querySelector('[data-tab=calendar]'));
     await tick();
-    assert.ok(menus().every((menu) => menu.open));
+    assert.ok(menus().every((menu) => !menu.open));
     setCalendarCheck(f.root, '[data-calendar-details]', false);
     await tick();
     assert.ok(menus().every((menu) => !menu.open));
@@ -3753,7 +3322,7 @@ test('built-in guide provides a localized color and icon legend with distinct de
   try {
     for (const language of ['ru', 'en'] as const) {
       f.plugin.settings.language = language;
-      click(f.root.querySelector('[data-tab=manualTab]'));
+      f.view.navigate('manualTab');
       f.view.rebuild();
       const legend = f.root.querySelector('.tp-manual-legend')!;
       assert.ok(legend);
@@ -3770,7 +3339,7 @@ test('built-in guide provides a localized color and icon legend with distinct de
       ])
         assert.ok(legend.querySelector(`svg[data-icon="${icon}"]`));
       assert.ok(legend.textContent?.includes(language === 'ru' ? 'Жёлтый' : 'Yellow'));
-      for (const symbol of ['◷', '✓', '?']) assert.ok(legend.textContent?.includes(symbol));
+      assert.ok(legend.textContent?.includes('✓'));
       assert.ok(legend.textContent?.includes(language === 'ru' ? 'Просрочено' : 'overdue'));
       assert.ok(
         [...f.root.querySelectorAll('.tp-manual-link')].some((link) =>
@@ -3837,6 +3406,8 @@ test('UI failing overdue work removes it from Today but keeps it in calendar and
       draft({ scheduled: addDays(day(), -1), due: addDays(day(), -1) }),
     );
     const task = f.plugin.repo.snapshot().tasks[0]!;
+    click(f.root.querySelector('.tp-today-overdue > summary'));
+    await tick();
     click(f.root.querySelector('.tp-fail-button'));
     await tick();
     assert.equal(f.root.querySelector('.tp-task'), null);
@@ -3868,50 +3439,6 @@ test('same-day task starts and ends in one card in every calendar view and detai
       }
     }
   } finally {
-    await f.close();
-  }
-});
-
-test('calendar load details open on request and close on Escape or scroll without note writes', async () => {
-  const f = await fixture();
-  let second: PlannerView | undefined;
-  try {
-    await f.plugin.service.createTask(draft({ plannedMinutes: 125 }));
-    const before = JSON.stringify(f.plugin.repo.snapshot());
-    click(f.root.querySelector('[data-tab=calendar]'));
-    const toggle = f.root.querySelector<HTMLButtonElement>('.tp-day-duration')!;
-    const popup = f.root.querySelector<HTMLElement>('.tp-day-load-popup')!;
-    assert.equal(toggle.textContent, '2 ч 5 мин');
-    assert.equal(popup.hidden, true);
-    click(toggle);
-    assert.equal(popup.hidden, false);
-    assert.equal(toggle.getAttribute('aria-expanded'), 'true');
-    popup.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    assert.equal(popup.hidden, true);
-    assert.equal(document.activeElement, toggle);
-    click(toggle);
-    f.root.dispatchEvent(new window.Event('scroll'));
-    assert.equal(popup.hidden, true);
-    second = new PlannerView({ app: f.app } as any, f.plugin);
-    await second.onOpen();
-    click(second.contentEl.querySelector('[data-tab=calendar]'));
-    click(toggle);
-    assert.equal(popup.hidden, false);
-    second.contentEl
-      .querySelector('.tp-day-duration')!
-      .dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true }));
-    assert.equal(
-      popup.hidden,
-      true,
-      'Interacting with another planner view closes the first popup',
-    );
-    assert.equal(JSON.stringify(f.plugin.repo.snapshot()), before);
-    assert.equal(
-      f.root.querySelector('.tp-day-today .tp-day-number')!.getAttribute('aria-current'),
-      'date',
-    );
-  } finally {
-    await second?.onClose();
     await f.close();
   }
 });
@@ -3986,68 +3513,54 @@ test('view preferences restore safely while calendar dates follow today and note
   }
 });
 
-test('active search has a removable chip and a contextual empty state without losing quick input', async () => {
+test('active search has a removable chip and a contextual empty state', async () => {
   const f = await fixture();
   try {
     assert.match(f.root.querySelector('.tp-empty')!.textContent!, /На сегодня/);
-    const title = f.root.querySelector<HTMLInputElement>('.tp-quick > input')!;
-    title.value = 'Unsaved quick text';
-    const search = f.root.querySelector<HTMLInputElement>('.tp-filters input')!;
+
+    const search = f.root.querySelector<HTMLInputElement>('.tp-filter-panel input')!;
     search.value = 'No result';
     search.dispatchEvent(new window.Event('input', { bubbles: true }));
     assert.equal(f.root.querySelectorAll('.tp-filter-chip').length, 1);
     assert.match(f.root.querySelector('.tp-empty')!.textContent!, /Ничего не найдено/);
     click(f.root.querySelector('.tp-filter-chip'));
-    assert.equal(f.root.querySelector<HTMLInputElement>('.tp-filters input')!.value, '');
-    assert.equal(
-      f.root.querySelector<HTMLInputElement>('.tp-quick > input')!.value,
-      'Unsaved quick text',
-    );
+    assert.equal(f.root.querySelector<HTMLInputElement>('.tp-filter-panel input')!.value, '');
   } finally {
     await f.close();
   }
 });
 
-test('full task draft restores description, work dates and schedule, then clears only after success', async () => {
+test('new task requires only a title and discards input from a cancelled form', async () => {
   const f = await fixture();
   try {
     const first = new TaskModal(f.plugin);
     first.open();
-    const form = first.contentEl.querySelector('form')!;
-    const title = first.contentEl.querySelector<HTMLInputElement>('input[type=text]')!;
-    title.value = 'Draft contact';
-    title.dispatchEvent(new window.Event('input', { bubbles: true }));
-    const description = first.contentEl.querySelector('textarea')!;
-    description.value = 'Keep this text';
-    description.dispatchEvent(new window.Event('input', { bubbles: true }));
-    const kind = [...first.contentEl.querySelectorAll('select')].find((s) =>
-      [...s.options].some((o) => o.value === 'contact'),
-    )!;
-    change(kind, 'contact');
-    const work = first.contentEl.querySelector<HTMLInputElement>('[data-field=workDates]')!;
-    work.value = JSON.stringify([addDays(day(), 1)]);
-    work.dispatchEvent(new window.Event('change', { bubbles: true }));
+    const root = first.contentEl;
+    const options = root.querySelector<HTMLDetailsElement>('[data-section=options]')!;
+    assert.equal(options.open, false);
+    assert.equal(root.querySelectorAll('details').length, 1);
+    for (const section of ['planning', 'repeat', 'tracking', 'description']) {
+      assert.equal(root.querySelector(`[data-section=${section}]`)?.closest('details'), options);
+    }
+    assert.equal(root.querySelector('[data-section=checklist]')?.closest('details'), null);
+    assert.ok(root.querySelector('.tp-task-fields select')?.querySelector('option[value=""]'));
+    root.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Cancelled title';
+    root.querySelector('textarea')!.value = 'Cancelled notes';
     first.close();
-    await f.plugin.saveSettings();
-    assert.equal(f.plugin.repo.snapshot().tasks.length, 0);
+
     const next = new TaskModal(f.plugin);
     next.open();
-    assert.equal(
-      next.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value,
-      'Draft contact',
-    );
-    assert.equal(next.contentEl.querySelector('textarea')!.value, 'Keep this text');
-    assert.equal(next.contentEl.querySelectorAll('.tp-work-date-list .tp-filter-chip').length, 1);
-    assert.equal(
-      next.contentEl.querySelector<HTMLDetailsElement>('[data-section=description]')!.open,
-      true,
-    );
+    const title = next.contentEl.querySelector<HTMLInputElement>('input[type=text]')!;
+    assert.equal(title.value, '');
+    assert.equal(next.contentEl.querySelector('textarea')!.value, '');
+    assert.equal(f.plugin.repo.snapshot().tasks.length, 0);
+    title.value = 'Inbox task';
     submit(next.contentEl.querySelector('form')!);
     await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.kind, 'contact');
-    assert.deepEqual(f.plugin.repo.snapshot().tasks[0]?.workDates, [addDays(day(), 1)]);
-    assert.deepEqual(f.plugin.settings.formDrafts, {});
-    assert.ok(form); // The closed form was never written to the vault.
+    const task = f.plugin.repo.snapshot().tasks[0]!;
+    assert.equal(task.title, 'Inbox task');
+    assert.equal(task.status, 'backlog');
+    assert.equal(task.scheduled, '');
   } finally {
     await f.close();
   }
@@ -4066,12 +3579,16 @@ test('work-day editor adds, rejects duplicate and late days, removes dates and p
     const root = modal.contentEl;
     const pick = root.querySelector<HTMLInputElement>('.tp-work-dates .tp-date')!;
     const add = root.querySelector('.tp-work-date-add')!;
-    pick.value = formatDate(addDays(day(), 1));
-    click(add);
-    pick.value = formatDate(addDays(day(), 2));
-    click(add);
+    const choose = (key: string) => {
+      click(root.querySelector('.tp-work-dates .tp-date-picker-button'));
+      const dayButton = root.querySelector(`.tp-work-dates [data-picker-day="${key}"]`);
+      if (!dayButton) click(root.querySelector('.tp-work-dates [data-picker-control=next]'));
+      click(root.querySelector(`.tp-work-dates [data-picker-day="${key}"]`));
+    };
+    choose(addDays(day(), 1));
+    choose(addDays(day(), 2));
     assert.equal(root.querySelectorAll('.tp-work-date-list .tp-filter-chip').length, 2);
-    assert.match(root.querySelector('.tp-work-distribution')!.textContent!, /31.*30.*30/);
+    assert.equal(root.querySelector('.tp-work-distribution'), null);
     pick.value = formatDate(addDays(day(), 1));
     click(add);
     assert.equal(root.querySelector<HTMLElement>('.tp-field-error')!.hidden, false);
@@ -4135,8 +3652,8 @@ test('saving failures keep fields and show an inline error, then allow retry', a
   try {
     const modal = new TaskModal(f.plugin, undefined, { title: 'Retry me' });
     modal.open();
-    const planned = modal.contentEl.querySelector<HTMLInputElement>('[data-field=plannedMinutes]')!;
-    planned.value = '-1';
+    const minutes = modal.contentEl.querySelector<HTMLInputElement>('[data-field=minutes]')!;
+    minutes.value = '-1';
     submit(modal.contentEl.querySelector('form')!);
     await tick();
     assert.ok(modal.contentEl.isConnected);
@@ -4149,16 +3666,16 @@ test('saving failures keep fields and show an inline error, then allow retry', a
       /Не удалось сохранить/,
     );
     assert.equal(f.plugin.repo.snapshot().tasks.length, 0);
-    planned.value = '30';
+    minutes.value = '30';
     submit(modal.contentEl.querySelector('form')!);
     await tick();
-    assert.equal(f.plugin.repo.snapshot().tasks[0]?.plannedMinutes, 30);
+    assert.equal(f.plugin.repo.snapshot().tasks[0]?.minutes, 30);
   } finally {
     await f.close();
   }
 });
 
-test('stale task form refuses to overwrite an external edit and keeps a recoverable draft', async () => {
+test('stale task form refuses to overwrite an external edit and preserves the open form', async () => {
   const f = await fixture();
   try {
     const file = await f.plugin.service.createTask(draft({ title: 'Original title' }));
@@ -4194,15 +3711,8 @@ test('stale task form refuses to overwrite an external edit and keeps a recovera
       reopened.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value,
       'External title',
     );
-    assert.match(
-      reopened.contentEl.querySelector('.tp-draft-banner')!.textContent!,
-      /Заметка изменилась/,
-    );
-    byText(reopened.contentEl, words('ru').restoreDraft).click();
-    assert.equal(
-      reopened.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value,
-      'My edited title',
-    );
+    reopened.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value =
+      'My edited title';
     submit(reopened.contentEl.querySelector('form')!);
     await tick();
     assert.equal(
@@ -4214,90 +3724,50 @@ test('stale task form refuses to overwrite an external edit and keeps a recovera
   }
 });
 
-test('draft restores repeat end, selected weekdays and exact invalid interval text', async () => {
+test('UI goal result is editable, readable and independent of existing task results', async () => {
   const f = await fixture();
   try {
-    const first = new TaskModal(f.plugin, undefined, { title: 'Repeat draft' });
-    first.open();
-    const repeat = [...first.contentEl.querySelectorAll('select')].find((s) =>
-      [...s.options].some((o) => o.value === 'builder'),
-    )!;
-    change(repeat, 'builder');
-    change(
-      first.contentEl.querySelector<HTMLInputElement>('.tp-repeat-until')!,
-      formatDate(addDays(day(), 40)),
+    const project = await f.plugin.service.createNote('project', 'Insurance', {});
+    await f.plugin.service.createTask(
+      draft({ title: 'Choose a doctor', project: project.path, result: 'Legacy task outcome' }),
     );
-    change(first.contentEl.querySelector<HTMLInputElement>('[data-field=repeatInterval]')!, '0');
-    click(first.contentEl.querySelector('.tp-repeat-days input[value=TH]'));
-    first.close();
-    const next = new TaskModal(f.plugin);
-    next.open();
-    assert.equal(
-      next.contentEl.querySelector<HTMLInputElement>('.tp-repeat-until')!.value,
-      formatDate(addDays(day(), 40)),
-    );
-    assert.equal(
-      next.contentEl.querySelector<HTMLInputElement>('[data-field=repeatInterval]')!.value,
-      '0',
-    );
-    assert.equal(
-      next.contentEl.querySelector<HTMLInputElement>('.tp-repeat-days input[value=TH]')!.checked,
-      true,
-    );
-    next.close();
-  } finally {
-    await f.close();
-  }
-});
-
-test('clearing an automatically restored draft does not bring back the old input on reopening', async () => {
-  const f = await fixture();
-  try {
-    const first = new TaskModal(f.plugin);
-    first.open();
-    first.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Temporary title';
-    first.close();
-    const next = new TaskModal(f.plugin);
-    next.open();
-    next.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value = '';
-    next.close();
-    const third = new TaskModal(f.plugin);
-    third.open();
-    assert.equal(third.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value, '');
-    assert.equal(third.contentEl.querySelector<HTMLElement>('.tp-draft-banner')!.hidden, true);
-    third.close();
-  } finally {
-    await f.close();
-  }
-});
-
-test('UI result shares the notes disclosure and saves literal multiline text', async () => {
-  const f = await fixture();
-  try {
-    const modal = new TaskModal(f.plugin);
-    modal.open();
-    modal.contentEl.querySelector<HTMLInputElement>('input[type=text]')!.value = 'Investigation';
-    modal.contentEl.querySelector<HTMLTextAreaElement>('textarea.tp-description')!.value =
-      'Initial context';
-    const result = modal.contentEl.querySelector<HTMLTextAreaElement>('textarea.tp-result')!;
-    assert.ok(result.closest('[data-section=description]'));
-    result.value = 'Completed\n<img src=x onerror=alert(1)>';
-    submit(modal.contentEl.querySelector('form')!);
-    await tick();
     const task = f.plugin.repo.snapshot().tasks[0]!;
-    assert.equal(task.result, result.value);
     const edit = new TaskModal(f.plugin, taskItem(task, day()));
     edit.open();
-    assert.equal(
-      edit.contentEl.querySelector<HTMLTextAreaElement>('.tp-result')!.value,
-      task.result,
-    );
-    assert.equal(
-      edit.contentEl.querySelector<HTMLDetailsElement>('[data-section=description]')!.open,
-      true,
-    );
-    assert.equal(edit.contentEl.querySelector('img'), null);
-    edit.close();
+    assert.equal(edit.contentEl.querySelector('.tp-result'), null);
+    edit.contentEl.querySelector<HTMLTextAreaElement>('.tp-description')!.value = 'Updated brief';
+    submit(edit.contentEl.querySelector('form')!);
+    await tick();
+    assert.equal(f.plugin.repo.snapshot().tasks[0]!.result, 'Legacy task outcome');
+
+    click(f.root.querySelector('[data-tab=projects]'));
+    f.root.querySelector<HTMLDetailsElement>('.tp-project')!.open = true;
+    await tick();
+    assert.equal(f.root.querySelector('.tp-goal-result'), null);
+    click(byText(f.root, 'Добавить результат'));
+    const dialog = document.querySelector('.tp-modal')!;
+    const result = dialog.querySelector<HTMLTextAreaElement>('.tp-result')!;
+    assert.equal(document.activeElement, result);
+    result.value = 'Policy issued\n<img src=x onerror=alert(1)>';
+    submit(dialog.querySelector('form')!);
+    await tick();
+
+    const outcome = f.root.querySelector('.tp-goal-result')!;
+    assert.equal(outcome.querySelector('p')?.textContent, result.value);
+    assert.equal(outcome.querySelector('img'), null);
+    assert.equal(f.plugin.repo.project(project.path)?.result, result.value);
+
+    click(outcome.querySelector('[aria-label="Изменить результат"]'));
+    const reopened = document.querySelector('.tp-modal')!;
+    const saved = reopened.querySelector<HTMLTextAreaElement>('.tp-result')!;
+    assert.equal(saved.value, result.value);
+    saved.value = '';
+    submit(reopened.querySelector('form')!);
+    await tick();
+    assert.equal(f.plugin.repo.project(project.path)?.result, undefined);
+    await f.plugin.service.undo();
+    await tick();
+    assert.equal(f.root.querySelector('.tp-goal-result p')?.textContent, result.value);
   } finally {
     await f.close();
   }
@@ -4378,57 +3848,6 @@ test('search cache reuses text and invalidates after task and project edits', as
   }
 });
 
-test('batched workload totals preserve unique unknown tasks and independent moved repeats', async () => {
-  const f = await fixture();
-  try {
-    const { calendarItems, dayLoads, workDays } = await import('../src/core/calendar');
-    const { isActive } = await import('../src/core/model');
-    const dates = ['2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04'];
-    const tasks = [
-      normalizeTask('multi.md', {
-        scheduled: dates[0],
-        workDates: [dates[1], dates[2]],
-        due: dates[3],
-      }),
-      normalizeTask('deadline.md', { due: dates[1] }),
-      normalizeTask('repeat.md', {
-        scheduled: dates[0],
-        recurrence: 'FREQ=DAILY;COUNT=4',
-        topMoves: { [dates[0]!]: dates[1] },
-        topOccurrences: { [dates[2]!]: { status: 'done' } },
-      }),
-      normalizeTask('estimated.md', {
-        scheduled: dates[0],
-        workDates: [dates[1]],
-        plannedMinutes: 101,
-      }),
-      normalizeTask('closed.md', { scheduled: dates[0], status: 'done' }),
-      normalizeTask('payment.md', { scheduled: dates[0], taskType: 'payment' }),
-    ];
-    for (const selected of [dates, dates.slice(1, 3), [dates[1]!], []]) {
-      const unknown = new Set<string>();
-      for (const task of tasks) {
-        if (task.plannedMinutes || task.kind === 'payment' || task.kind === 'subscription')
-          continue;
-        for (const item of calendarItems(task, selected[0] || '', selected.at(-1) || ''))
-          if (isActive(item.status) && (item.calendarRole === 'work' || !workDays(task).length))
-            unknown.add(task.path + '\0' + (item.recurring ? item.key : ''));
-      }
-      (f.view as any).main.replaceChildren();
-      const loads = dayLoads(tasks, dates, 480);
-      (f.view as any).workloadPanel(tasks, selected, loads);
-      const panel = f.root.querySelector<HTMLElement>('.tp-workload-panel')!;
-      assert.equal(Number(panel.dataset.unestimatedTasks), unknown.size);
-      assert.equal(
-        Number(panel.dataset.plannedMinutes),
-        selected.reduce((n, date) => n + loads.get(date)!.minutes, 0),
-      );
-    }
-  } finally {
-    await f.close();
-  }
-});
-
 test('select search announces active options and removes options hidden while open', async () => {
   const f = await fixture();
   try {
@@ -4450,6 +3869,57 @@ test('select search announces active options and removes options hidden while op
     await tick();
     assert.equal(wrapper.querySelectorAll('.tp-select-option').length, 0);
     assert.equal(search.getAttribute('aria-activedescendant'), null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('multi-select Inbox and direct checklist updates use their visible entry points', async () => {
+  const f = await fixture();
+  try {
+    const w = words('ru');
+    const project = await f.plugin.service.createNote('project', 'Здоровье', {});
+    await f.plugin.service.createTask(
+      draft({
+        title: 'Inbox A',
+        scheduled: '',
+        checklist: [{ id: 'one', title: 'Step', done: false }],
+      }),
+    );
+    await f.plugin.service.createTask(draft({ title: 'Inbox B', scheduled: '' }));
+    f.view.navigate('inbox');
+    click(f.root.querySelector('.tp-progress-action'));
+    click(document.querySelector('.tp-progress-editor input'));
+    await tick();
+    assert.equal(
+      f.plugin.repo.snapshot().tasks.find((task) => task.title === 'Inbox A')!.checklist?.[0]?.done,
+      true,
+    );
+    document
+      .querySelector('.tp-progress-editor')
+      ?.closest('.modal-container')
+      ?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+    // Select both undated notes and apply a goal while leaving their dates empty.
+    click(f.root.querySelector('[data-inbox-select]'));
+    for (const box of f.root.querySelectorAll('.tp-task [role=checkbox]')) click(box);
+    click(byText(f.root, `${w.editSelected} (2)`));
+    const bulk = document.querySelector<HTMLFormElement>('.tp-batch-form')!;
+    change(bulk.querySelector('select')!, project.path);
+    submit(bulk);
+    await tick();
+    const edited = f.plugin.repo.snapshot().tasks.filter((task) => task.title.startsWith('Inbox '));
+    assert.equal(edited.length, 2);
+    assert.ok(edited.every((task) => task.project === project.path && task.scheduled === ''));
+
+    click(byText(f.root, w.add));
+    const form = document.querySelector<HTMLFormElement>('.tp-task-create')!;
+    const title = 'Позвонить завтра 10:00 #Здоровье';
+    form.querySelector<HTMLInputElement>('input[type=text]')!.value = title;
+    submit(form);
+    await tick();
+    const added = f.plugin.repo.snapshot().tasks.find((task) => task.title === title)!;
+    assert.equal(added.scheduled, '');
+    assert.equal(added.project, '');
   } finally {
     await f.close();
   }

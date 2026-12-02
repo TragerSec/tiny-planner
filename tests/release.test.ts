@@ -27,15 +27,17 @@ const run = (folder: string, script: string, args: string[] = [], tag = '') =>
     env: { ...process.env, RELEASE_TAG: tag },
   });
 
-test('CI verifies the reviewed bundle before rebuilding on every branch and releases only updater assets', () => {
+test('CI checks generated assets before the release workflow attests and publishes them', () => {
   type Workflow = {
     permissions: { contents: string };
+    on: { workflow_call: { outputs: { release_digest: { value: string } } } };
     jobs: Record<
       string,
       {
+        uses?: string;
+        needs?: string;
         steps: {
           run?: string;
-          if?: string;
           name?: string;
           uses?: string;
           with?: Record<string, string>;
@@ -48,18 +50,25 @@ test('CI verifies the reviewed bundle before rebuilding on every branch and rele
   assert.equal(check.permissions.contents, 'read');
   const steps = check.jobs.check!.steps;
   const verification = steps.findIndex((s) => s.run === 'npm run verify:build');
-  assert.ok(verification >= 0 && verification < steps.findIndex((s) => s.run === 'npm run check'));
-  assert.equal(steps[verification]!.if, undefined);
+  const checks = steps.findIndex((s) => s.run === 'npm run check');
+  const browser = steps.findIndex((s) => s.run === 'npm run test:browser');
+  assert.ok(checks >= 0 && checks < verification && verification < browser);
+  assert.match(
+    check.on.workflow_call.outputs.release_digest.value,
+    /jobs.check.outputs.release_digest/,
+  );
   assert.ok(steps.every((s) => !s.run || !/git (push|commit)|--method PUT/.test(s.run)));
-  assert.ok(steps.some((s) => s.run === 'npm run test:browser'));
   const release = parse(readFileSync('.github/workflows/release.yml', 'utf8')) as Workflow;
-  const publish = release.jobs.release!.steps.find(
-    (s) => s.name === 'Create or update release',
-  )!.run!;
-  assert.match(publish, /main\.js manifest\.json styles\.css --verify-tag/);
-  assert.match(publish, /--notes-file RELEASE_NOTES\.md/);
-  assert.doesNotMatch(publish, /LICENSE|THIRD_PARTY/);
-  const attest = release.jobs.release!.steps.find((s) => s.name === 'Attest release assets')!;
+  assert.equal(release.jobs.check!.uses, './.github/workflows/check.yml');
+  assert.equal(release.jobs.release!.needs, 'check');
+  const releaseSteps = release.jobs.release!.steps;
+  const comparison = releaseSteps.findIndex(
+    (s) => s.name === 'Rebuild and compare with the tested plugin files',
+  );
+  const attestation = releaseSteps.findIndex((s) => s.name === 'Attest release assets');
+  const publication = releaseSteps.findIndex((s) => s.run === 'bash scripts/publish-release.sh');
+  assert.ok(comparison >= 0 && comparison < attestation && attestation < publication);
+  const attest = releaseSteps[attestation]!;
   assert.match(attest.uses!, /@[0-9a-f]{40}$/);
   assert.deepEqual(attest.with!['subject-path']!.trim().split('\n'), [
     'main.js',
@@ -67,12 +76,9 @@ test('CI verifies the reviewed bundle before rebuilding on every branch and rele
     'styles.css',
   ]);
 });
-test('release publication creates missing releases, updates existing releases and preserves failures', () => {
+test('release publication creates releases, resumes drafts and verifies existing published assets', () => {
   const workflow = parse(readFileSync('.github/workflows/release.yml', 'utf8'));
-  const publish = workflow.jobs.release.steps.find(
-    (step: { name?: string }) => step.name === 'Create or update release',
-  ).run;
-  assert.equal(workflow.jobs.release.if, 'github.event.deleted != true');
+  assert.equal(workflow.jobs.check.if, 'github.event.deleted != true');
   assert.equal(workflow.concurrency['cancel-in-progress'], false);
   assert.match(workflow.concurrency.group, /github.ref/);
   const folder = mkdtempSync(resolve('.test-build/release-publish-'));
@@ -84,10 +90,11 @@ test('release publication creates missing releases, updates existing releases an
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.TP_RELEASE_CALLS, JSON.stringify(args) + '\\n');
+const assets = ['main.js', 'manifest.json', 'styles.css'];
+const scenario = process.env.TP_RELEASE_SCENARIO;
 if (args[0] === 'api') {
-  if (process.env.TP_RELEASE_SCENARIO === 'missing') {
-    console.error('gh: Not Found (HTTP 404)'); process.exit(1);
-  }
+  if (scenario === 'draft') console.log('true');
+  if (scenario === 'published' || scenario === 'mismatch') console.log('false');
   if (process.env.TP_RELEASE_SCENARIO === 'forbidden') {
     console.error('gh: Resource not accessible (HTTP 403)'); process.exit(1);
   }
@@ -96,13 +103,19 @@ if (args[0] === 'api') {
   }
 } else if (args[1] === process.env.TP_RELEASE_FAIL) {
   console.error('simulated ' + args[1] + ' failure'); process.exit(1);
+} else if (args[1] === 'download') {
+  const dir = args[args.indexOf('--dir') + 1];
+  for (const asset of assets) fs.copyFileSync(asset, dir + '/' + asset);
+  if (scenario === 'mismatch') fs.appendFileSync(dir + '/main.js', 'stale');
 }
 `,
   );
   chmodSync(executable, 0o755);
+  for (const asset of ['main.js', 'manifest.json', 'styles.css'])
+    writeFileSync(join(folder, asset), asset);
   const execute = (scenario: string, fail = '') => {
     writeFileSync(log, '');
-    const result = spawnSync('bash', ['-c', publish], {
+    const result = spawnSync('bash', [resolve(root, 'scripts/publish-release.sh')], {
       cwd: folder,
       encoding: 'utf8',
       env: {
@@ -126,10 +139,22 @@ if (args[0] === 'api') {
     const missing = execute('missing');
     assert.equal(missing.result.status, 0, missing.result.stderr);
     assert.deepEqual(missing.operations, ['create']);
-    assert.deepEqual(missing.calls[0], ['api', 'repos/TragerSec/tiny-planner/releases/tags/1.0.2']);
+    assert.deepEqual(missing.calls[0].slice(0, 3), [
+      'api',
+      '--paginate',
+      'repos/TragerSec/tiny-planner/releases',
+    ]);
     assert.ok(missing.calls[1].includes('--verify-tag'));
+    assert.deepEqual(missing.calls[1].slice(-3), ['main.js', 'manifest.json', 'styles.css']);
+    const published = execute('published');
+    assert.equal(published.result.status, 0, published.result.stderr);
+    assert.deepEqual(published.operations, ['download']);
+    const mismatch = execute('mismatch');
+    assert.equal(mismatch.result.status, 1);
+    assert.deepEqual(mismatch.operations, ['download']);
+    assert.match(mismatch.result.stderr, /Published asset differs: main.js/);
     for (const repeat of [0, 1]) {
-      const existing = execute('exists');
+      const existing = execute('draft');
       assert.equal(existing.result.status, 0, `Retry ${repeat}: ${existing.result.stderr}`);
       assert.deepEqual(existing.operations, ['upload', 'edit']);
       assert.deepEqual(existing.calls[1], [
@@ -164,8 +189,8 @@ if (args[0] === 'api') {
     }
     for (const [scenario, operation, expected] of [
       ['missing', 'create', ['create']],
-      ['exists', 'upload', ['upload']],
-      ['exists', 'edit', ['upload', 'edit']],
+      ['draft', 'upload', ['upload']],
+      ['draft', 'edit', ['upload', 'edit']],
     ] as const) {
       const failure = execute(scenario, operation);
       assert.notEqual(failure.result.status, 0);
@@ -219,20 +244,21 @@ test('release bump preserves dependency packages and history; invalid inputs do 
   }
 });
 
-test('committed build verification rejects stale runtime without replacing it', () => {
+test('build verification rejects stale runtime without replacing it', () => {
   const folder = fixture();
   try {
     mkdirSync(join(folder, 'src'));
     writeFileSync(join(folder, 'src/main.ts'), 'export const version = 1;\n');
+    writeFileSync(join(folder, 'LICENSE'), 'Test license.\n');
     writeFileSync(join(folder, 'THIRD_PARTY_NOTICES.md'), 'Test fixture.\n');
     assert.equal(run(folder, 'build.mjs').status, 0);
-    const committed = readFileSync(join(folder, 'main.js'));
-    assert.equal(run(folder, 'verify-build.mjs').status, 0);
+    const generated = readFileSync(join(folder, 'main.js'));
+    assert.equal(run(folder, 'build.mjs', ['--verify']).status, 0);
     writeFileSync(join(folder, 'src/main.ts'), 'export const version = 2;\n');
-    const stale = run(folder, 'verify-build.mjs');
+    const stale = run(folder, 'build.mjs', ['--verify']);
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /main.js differs from the source build/);
-    assert.deepEqual(readFileSync(join(folder, 'main.js')), committed);
+    assert.deepEqual(readFileSync(join(folder, 'main.js')), generated);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

@@ -1,12 +1,27 @@
-import { Modal, Notice } from 'obsidian';
-import { Area, Kind, Occurrence, Project, Task, Status, STATUSES, isActive } from '../core/model';
+import { Modal, Notice, setIcon, setTooltip } from 'obsidian';
+import {
+  Area,
+  ChecklistStep,
+  ChecklistKind,
+  Kind,
+  Occurrence,
+  Project,
+  Task,
+  Status,
+  STATUSES,
+  defaultTaskStatus,
+  isActive,
+  occurrenceChecklist,
+} from '../core/model';
 import { addDays, day, dateKey, formatDate, parseDate } from '../core/dates';
+import { reviewTasks } from '../core/review';
 import { expenseValue, plannedExpenses } from '../core/expenses';
 import { nextPaymentDate } from '../core/subscriptions';
 import { TaskDraft } from '../services/tasks';
 import { recurrenceEnd, withRecurrenceEnd, firstRepeatDate } from '../core/recurrence';
 import {
   button,
+  iconButton,
   stabilizeButton,
   el,
   field,
@@ -17,36 +32,59 @@ import {
   writeDate,
   timeInput,
   readTime,
+  segmentedProgress,
+  checklistCheckbox,
+  updateSegmentedProgress,
 } from './dom';
-import { keepFormDraft, taskDraftBaseline } from './form-draft';
+import { syncDatedStatus, setSelectValue } from './selection';
 import { repeatEditor, repeatPreview, simpleSchedule } from './repeat-editor';
 import { workDaysEditor } from './work-days';
 import { words, Words, messageText } from './i18n';
 import type TinyPlanner from '../main';
 export class BaseModal extends Modal {
   readonly w: Words;
-  protected draft?: ReturnType<typeof keepFormDraft>;
   private formError?: HTMLElement;
+  private listeners?: AbortController;
   constructor(readonly plugin: TinyPlanner) {
     super(plugin.app);
     this.w = words(plugin.settings.language);
   }
   onOpen(): void {
+    this.listeners?.abort();
+    this.contentEl.replaceChildren();
+    this.formError = undefined;
+    const win = this.contentEl.ownerDocument.defaultView!;
+    this.listeners = new win.AbortController();
+    const signal = this.listeners.signal;
     this.contentEl.classList.add('tp-modal');
     this.contentEl.lang = this.plugin.settings.language;
+    const wrapsChecklist = this.contentEl.ownerDocument.defaultView?.CSS?.supports(
+      'field-sizing',
+      'content',
+    );
     const grow = (areas: HTMLTextAreaElement[]) => {
-      const visible = areas.filter((area) => area.getClientRects().length > 0);
-      for (const area of visible) area.setCssStyles({ height: 'auto' });
-      const heights = visible.map((area) => Math.max(96, area.scrollHeight + 2));
+      const visible = areas.filter(
+        (area) =>
+          area.getClientRects().length > 0 &&
+          !(wrapsChecklist && area.classList.contains('tp-checklist-title')),
+      );
+      for (const area of visible) area.style.removeProperty('height');
+      const heights = visible.map((area) =>
+        Math.max(area.classList.contains('tp-checklist-title') ? 0 : 96, area.scrollHeight + 2),
+      );
       visible.forEach((area, index) => area.setCssStyles({ height: `${heights[index]}px` }));
     };
     const growAll = () =>
       grow([...this.contentEl.querySelectorAll<HTMLTextAreaElement>('textarea')]);
-    this.contentEl.addEventListener('input', (event) => {
-      const target = event.target as HTMLElement;
-      if (target.tagName === 'TEXTAREA') grow([target as HTMLTextAreaElement]);
-    });
-    this.contentEl.addEventListener('toggle', growAll, true);
+    this.contentEl.addEventListener(
+      'input',
+      (event) => {
+        const target = event.target as HTMLElement;
+        if (target.tagName === 'TEXTAREA') grow([target as HTMLTextAreaElement]);
+      },
+      { signal },
+    );
+    this.contentEl.addEventListener('toggle', growAll, { capture: true, signal });
     this.contentEl.addEventListener(
       'invalid',
       (event) => {
@@ -56,7 +94,7 @@ export class BaseModal extends Modal {
           parent = parent.parentElement;
         }
       },
-      true,
+      { capture: true, signal },
     );
     this.contentEl.ownerDocument.defaultView?.queueMicrotask(growAll);
     this.contentEl.style.setProperty(
@@ -65,27 +103,199 @@ export class BaseModal extends Modal {
     );
   }
   onClose(): void {
-    this.draft?.capture();
+    this.listeners?.abort();
     this.contentEl.replaceChildren();
   }
   async run(fn: () => Promise<unknown>, close = true): Promise<void> {
+    const signal = this.listeners?.signal;
+    this.formError?.remove();
+    this.formError = undefined;
     try {
       await fn();
-      if (close) {
-        this.draft?.commit();
-        this.close();
-      }
+      if (close && !signal?.aborted) this.close();
     } catch (e) {
-      this.draft?.capture();
-      this.formError ??= el(this.contentEl, 'p', 'tp-form-error');
-      this.formError.setAttribute('role', 'alert');
-      this.formError.textContent = `${this.w.saveError} ${messageText(e instanceof Error ? e.message : String(e), this.plugin.settings.language)}`;
-      new Notice(
-        messageText(e instanceof Error ? e.message : String(e), this.plugin.settings.language),
+      const message = messageText(
+        e instanceof Error ? e.message : String(e),
+        this.plugin.settings.language,
       );
+      if (signal?.aborted) {
+        new Notice(message);
+        return;
+      }
+      const actions = this.contentEl.querySelector('.tp-modal-actions');
+      this.formError ??= el(actions?.parentElement ?? this.contentEl, 'p', 'tp-form-error');
+      if (actions) actions.before(this.formError);
+      this.formError.setAttribute('role', 'alert');
+      this.formError.textContent = `${this.w.saveError} ${message}`;
+      this.formError.scrollIntoView?.({ block: 'nearest' });
     }
   }
 }
+export class InboxBatchModal extends BaseModal {
+  constructor(
+    plugin: TinyPlanner,
+    private readonly tasks: Task[],
+    private readonly onApplied: (paths: string[]) => void,
+  ) {
+    super(plugin);
+  }
+  onOpen(): void {
+    super.onOpen();
+    const { w } = this;
+    el(this.contentEl, 'h2', '', w.editSelected);
+    const summary = el(this.contentEl, 'p', 'tp-muted');
+    const remaining = new Map(this.tasks.map((task) => [task.path, task]));
+    const form = el(this.contentEl, 'form', 'tp-batch-form');
+    const grid = el(form, 'div', 'tp-form-grid');
+    const date = dateInput(
+      field(grid, w.date),
+      '',
+      this.plugin.settings.dateFormat,
+      this.plugin.settings.language,
+    );
+    const goals = [...this.plugin.repo.snapshot().projects].sort((a, b) =>
+      this.plugin.compareProjects(a, b),
+    );
+    const goal = select(
+      field(grid, w.project),
+      [
+        ['keep', w.keepGoal],
+        ['', w.noProject],
+        ...goals.map((project): [string, string] => [
+          project.path,
+          this.plugin.projectLabel(project),
+        ]),
+      ],
+      'keep',
+    );
+    const actions = el(form, 'div', 'tp-modal-actions');
+    const cancel = button(actions, w.cancel, () => this.close());
+    const save = el(actions, 'button', 'mod-cta', w.save);
+    save.type = 'submit';
+    const refresh = () => {
+      summary.textContent = `${w.bulkSummary} · ${remaining.size}`;
+      save.disabled = !date.value.trim() && goal.value === 'keep';
+    };
+    for (const control of [date, goal]) control.addEventListener('change', refresh);
+    date.addEventListener('input', refresh);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      const project = goal.value === 'keep' ? undefined : goal.value;
+      save.disabled = cancel.disabled = true;
+      void this.run(async () => {
+        const scheduled = readDate(date);
+        if (!scheduled && project === undefined) throw new Error(w.bulkHelp);
+        const applied: string[] = [];
+        const failures: string[] = [];
+        for (const [path, task] of remaining) {
+          try {
+            await this.plugin.service.updateInbox(path, scheduled, project);
+            applied.push(path);
+            remaining.delete(path);
+          } catch (error) {
+            failures.push(
+              `${task.title} · ${messageText(error instanceof Error ? error.message : String(error), this.plugin.settings.language)}`,
+            );
+          }
+        }
+        if (applied.length) this.onApplied(applied);
+        if (failures.length) throw new Error(`${w.bulkFailed}: ${failures.join('; ')}`);
+      }).finally(() => {
+        cancel.disabled = false;
+        refresh();
+      });
+    });
+    refresh();
+  }
+}
+
+export class WeeklyReviewModal extends BaseModal {
+  constructor(
+    plugin: TinyPlanner,
+    private readonly tasks: Task[],
+  ) {
+    super(plugin);
+  }
+  onOpen(): void {
+    super.onOpen();
+    const { w } = this;
+    el(this.contentEl, 'h2', '', w.weekReview);
+    const { overdue, upcoming } = reviewTasks(this.tasks, day());
+    if (!overdue.length && !upcoming.length) el(this.contentEl, 'p', 'tp-muted', w.reviewEmpty);
+    for (const [label, items] of [
+      [w.overdue, overdue],
+      [w.nextSevenDays, upcoming],
+    ] as const) {
+      if (!items.length) continue;
+      const section = el(this.contentEl, 'section', 'tp-review-section');
+      el(section, 'h3', '', label);
+      for (const item of items) {
+        const row = el(section, 'div', 'tp-review-row');
+        button(
+          row,
+          item.task.title,
+          () => {
+            this.close();
+            new TaskModal(this.plugin, item).open();
+          },
+          'tp-review-title',
+        );
+        const date = item.end || item.date;
+        const time = el(row, 'time', 'tp-muted', formatDate(date, this.plugin.settings.dateFormat));
+        time.dateTime = date;
+        iconButton(row, 'calendar-days', w.reschedule, () => {
+          this.close();
+          new MoveModal(this.plugin, item).open();
+        });
+      }
+    }
+  }
+}
+
+export class ChecklistProgressModal extends BaseModal {
+  constructor(
+    plugin: TinyPlanner,
+    private readonly item: Occurrence,
+    private readonly kind: ChecklistKind,
+  ) {
+    super(plugin);
+  }
+  onOpen(): void {
+    super.onOpen();
+    const { w, item, kind } = this;
+    this.contentEl.classList.add('tp-progress-dialog');
+    el(this.contentEl, 'h2', '', w[kind]);
+    el(this.contentEl, 'p', 'tp-muted tp-progress-task', item.task.title);
+    const list = el(this.contentEl, 'div', 'tp-progress-editor');
+    for (const step of occurrenceChecklist(item.task, item.recurring, item.key, kind)) {
+      const label = el(list, 'label', 'tp-checklist-toggle tp-progress-step');
+      const check = checklistCheckbox(label, step.done);
+      el(label, 'span', 'tp-progress-step-title', step.title);
+      check.addEventListener('change', () => {
+        const done = check.checked;
+        check.disabled = true;
+        void this.run(async () => {
+          try {
+            await this.plugin.service.setChecklistStep(item, kind, step.id, done);
+          } catch (error) {
+            check.checked = !done;
+            throw error;
+          }
+        }, false).finally(() => {
+          check.disabled = false;
+          if (
+            check.isConnected &&
+            (label.contains(check.ownerDocument.activeElement) ||
+              check.ownerDocument.activeElement === check.ownerDocument.body)
+          )
+            check.focus();
+        });
+      });
+    }
+  }
+}
+
 export class TaskModal extends BaseModal {
   constructor(
     plugin: TinyPlanner,
@@ -103,31 +313,31 @@ export class TaskModal extends BaseModal {
       new SubscriptionModal(this.plugin, task).open();
       return;
     }
-    el(
-      this.contentEl,
-      'h2',
-      '',
-      task
-        ? task.kind === 'payment'
-          ? w.editPayment
-          : w.edit
-        : this.defaults.kind === 'payment'
-          ? w.addPayment
-          : w.add,
-    );
-    if (this.item?.recurring)
+    if (task?.kind === 'payment') {
+      this.close();
+      new PaymentModal(this.plugin, this.item).open();
+      return;
+    }
+    el(this.contentEl, 'h2', '', task ? w.edit : w.add);
+    if (this.item?.recurring && this.item.date && this.item.date !== task?.scheduled)
       el(
         this.contentEl,
         'p',
         'tp-muted',
         formatDate(this.item.date, this.plugin.settings.dateFormat),
       );
-    const form = el(this.contentEl, 'form');
-    const title = input(field(form, w.title), 'text', task?.title ?? this.defaults.title ?? '');
+    this.modalEl.classList.add('tp-task-dialog');
+    const form = el(this.contentEl, 'form', 'tp-task-form');
+    const title = input(
+      field(form, w.title),
+      'text',
+      task?.title ?? this.defaults.title ?? '',
+      w.quick,
+    );
     title.required = true;
     title.maxLength = 1000;
     const snap = this.plugin.repo.snapshot();
-    const grid = el(form, 'div', 'tp-form-grid');
+    const grid = el(form, 'div', 'tp-form-grid tp-task-fields');
     const project = select(
       field(grid, w.project),
       [
@@ -144,8 +354,10 @@ export class TaskModal extends BaseModal {
       o.value = task.project;
       project.value = task.project;
     }
+    const dateLabel = field(grid, w.date);
+    dateLabel.classList.add('tp-task-date-field');
     const date = dateInput(
-      field(grid, w.date),
+      dateLabel,
       task?.scheduled ?? this.defaults.scheduled ?? '',
       this.plugin.settings.dateFormat,
       this.plugin.settings.language,
@@ -159,18 +371,26 @@ export class TaskModal extends BaseModal {
       this.plugin.settings.language,
     );
     const shortcuts = el(form, 'div', 'tp-date-shortcuts');
-    button(shortcuts, w.today, () => {
-      writeDate(date, day());
-    });
-    button(shortcuts, w.tomorrow, () => {
-      writeDate(date, addDays(day(), 1));
-    });
-    button(shortcuts, w.noDate, () => {
+    const selectedDay = () => parseDate(date.value, this.plugin.settings.dateFormat);
+    const today = day();
+    const tomorrow = addDays(today, 1);
+    const todayChoice = button(shortcuts, w.today, () => writeDate(date, today));
+    const tomorrowChoice = button(shortcuts, w.tomorrow, () => writeDate(date, tomorrow));
+    const noDateChoice = button(shortcuts, w.noDate, () => {
       if (!repeat.value) {
-        date.value = '';
-        due.value = '';
+        writeDate(date, '');
+        writeDate(due, '');
       }
     });
+    const updateShortcuts = () => {
+      const value = selectedDay();
+      todayChoice.setAttribute('aria-pressed', String(value === today));
+      tomorrowChoice.setAttribute('aria-pressed', String(value === tomorrow));
+      noDateChoice.setAttribute('aria-pressed', String(!date.value.trim()));
+    };
+    date.addEventListener('input', updateShortcuts);
+    date.addEventListener('change', updateShortcuts);
+    updateShortcuts();
     const opts: [string, string][] = [
       ['', w.never],
       ['FREQ=DAILY', w.daily],
@@ -185,8 +405,10 @@ export class TaskModal extends BaseModal {
       .split(';')
       .filter((part) => !part.startsWith('UNTIL='))
       .join(';');
+    const repeatField = field(grid, w.repeat);
+    repeatField.classList.add('tp-repeat-field');
     const repeat = select(
-      field(grid, w.repeat),
+      repeatField,
       opts,
       opts.some((o) => o[0] === preset) ? preset : simpleSchedule(rule) ? 'builder' : 'custom',
     );
@@ -213,8 +435,11 @@ export class TaskModal extends BaseModal {
         due.setCustomValidity('');
         repeating = next;
       }
-      dueLabel.querySelector('span')!.textContent = next ? w.repeatUntil : w.due;
+      const dueName = next ? w.repeatUntil : w.due;
+      dueLabel.querySelector('span')!.textContent = dueName;
+      due.setAttribute('aria-label', dueName);
       due.classList.toggle('tp-repeat-until', next);
+      noDateChoice.disabled = next;
       if (repeat.value && !date.value) writeDate(date, day());
     };
     repeat.addEventListener('change', () => {
@@ -273,9 +498,9 @@ export class TaskModal extends BaseModal {
     };
     repeat.addEventListener('change', updatePreview);
     custom.addEventListener('change', updatePreview);
-    date.addEventListener('blur', updatePreview);
+    date.addEventListener('input', updatePreview);
     date.addEventListener('change', updatePreview);
-    due.addEventListener('blur', updatePreview);
+    due.addEventListener('input', updatePreview);
     due.addEventListener('change', updatePreview);
     updatePreview();
     const appointment = timeInput(
@@ -286,7 +511,7 @@ export class TaskModal extends BaseModal {
     );
     const kind = select(
       field(grid, w.kind),
-      (['task', 'meeting', 'contact', 'payment', 'status'] as Kind[]).map((k) => [k, w[k]]),
+      (['task', 'meeting', 'contact', 'status'] as Kind[]).map((k) => [k, w[k]]),
       task?.kind ?? this.defaults.kind ?? 'task',
     );
     const priority = select(
@@ -298,15 +523,6 @@ export class TaskModal extends BaseModal {
       ],
       task?.priority ?? this.defaults.priority ?? 'normal',
     );
-    const planned = input(
-      field(grid, w.plannedMinutes),
-      'number',
-      String(task?.plannedMinutes ?? this.defaults.plannedMinutes ?? 0),
-    );
-    planned.dataset.field = 'plannedMinutes';
-    planned.min = '0';
-    planned.max = '10000000';
-    planned.step = '1';
     const minutes = input(
       field(grid, w.minutes),
       'number',
@@ -318,137 +534,119 @@ export class TaskModal extends BaseModal {
     const status = select(
       field(grid, w.status),
       STATUSES.map((s) => [s, w[s]]),
-      this.item?.status ?? this.defaults.status ?? (this.defaults.scheduled ? 'todo' : 'backlog'),
+      this.item?.status ?? this.defaults.status ?? defaultTaskStatus(date.value),
     );
     status.setAttribute('aria-label', w.status);
-    const price = this.item
-      ? expenseValue(this.item)
-      : { amount: this.defaults.amount ?? null, currency: this.defaults.currency ?? 'USD' };
-    const amountLabel = field(grid, w.paymentAmount);
-    const amount = input(amountLabel, 'number', price.amount === null ? '' : String(price.amount));
-    amount.dataset.field = 'amount';
-    amount.min = '0';
-    amount.max = '1000000000000';
-    amount.step = 'any';
-    const currencyLabel = field(grid, w.currency);
-    const currency = input(currencyLabel, 'text', price.currency);
-    currency.maxLength = 3;
-    currency.pattern = '[A-Za-z]{3}';
-    const paidLabel = field(grid, w.paidOn);
-    const paymentDate = dateInput(
-      paidLabel,
-      this.item?.status === 'done'
-        ? this.item.recurring
-          ? task?.occurrences[this.item.key]?.resolvedOn ||
-            dateKey(task?.occurrences[this.item.key]?.resolvedAt) ||
-            ''
-          : task?.resolvedOn || ''
-        : day(),
-      this.plugin.settings.dateFormat,
-      this.plugin.settings.language,
-    );
-    const updatePayment = () => {
-      const payment = kind.value === 'payment';
-      amountLabel.hidden = currencyLabel.hidden = !payment;
-      amount.disabled = currency.disabled = !payment;
-      currency.required = payment;
-      paidLabel.hidden = !payment || status.value !== 'done';
-      paymentDate.disabled = paidLabel.hidden;
-      paymentDate.required = !paidLabel.hidden;
-      for (const option of status.options)
-        option.textContent =
-          payment && option.value === 'done'
-            ? w.paymentDone
-            : payment && option.value === 'failed'
-              ? w.paymentFailed
-              : w[option.value as Status];
-    };
-    kind.addEventListener('change', updatePayment);
-    status.addEventListener('change', updatePayment);
-    updatePayment();
-    for (const control of [
-      project,
-      status,
-      kind,
-      priority,
-      date,
-      appointment,
-      due,
-      repeat,
-      planned,
-      minutes,
-      amount,
-      currency,
-      paymentDate,
-    ]) {
-      grid.appendChild(control.closest('.tp-field')!);
-    }
-    form.insertBefore(shortcuts, grid.nextSibling);
-    const description = el(field(form, w.description), 'textarea', 'tp-description');
-    description.value = task?.description ?? this.defaults.description ?? '';
+    const initialDescription = task?.description ?? this.defaults.description ?? '';
+    const description = el(form, 'textarea', 'tp-description');
+    description.setAttribute('aria-label', w.description);
+    description.value = initialDescription;
     description.rows = 3;
     description.maxLength = 100000;
-    description.placeholder = w.description;
-    const result = el(field(form, w.result), 'textarea', 'tp-result');
-    result.value = this.item?.recurring
-      ? (task?.occurrences[this.item.key]?.result ?? '')
-      : (task?.result ?? this.defaults.result ?? '');
-    result.rows = 3;
-    result.maxLength = 100000;
-    result.placeholder = w.resultHint;
-    result.disabled = !!this.item?.recurring && !this.item.key;
     const work = workDaysEditor(
       form,
       task?.workDates ?? this.defaults.workDates ?? [],
       date,
       due,
-      planned,
       repeat,
       w,
       this.plugin.settings.dateFormat,
       this.plugin.settings.language,
     );
+    const compact = !task;
+    form.classList.toggle('tp-task-create', compact);
+    const advanced = compact ? el(form, 'details', 'tp-form-section tp-task-options') : null;
+    if (advanced) {
+      advanced.dataset.section = 'options';
+      el(advanced, 'summary', '', w.taskOptions);
+    }
+    const optional = advanced ? el(advanced, 'div', 'tp-form-section-body') : form;
     const group = (label: string, name: string, opened: boolean) => {
-      const details = el(form, 'details', 'tp-form-section');
+      if (compact) {
+        const section = el(optional, 'section', 'tp-task-option-group');
+        section.dataset.section = name;
+        el(section, 'h3', '', label);
+        return section;
+      }
+      const details = el(optional, 'details', 'tp-form-section');
       details.dataset.section = name;
       details.open = opened;
       el(details, 'summary', '', label);
       return el(details, 'div', 'tp-form-section-body');
     };
-    const planning = group(
-      w.planningOptions,
-      'planning',
-      !!appointment.value ||
-        !['todo', 'backlog'].includes(status.value) ||
-        priority.value !== 'normal' ||
-        Number(planned.value) > 0 ||
-        work.value().length > 0,
-    );
+    const projectField = project.closest('.tp-field')!;
+    grid.prepend(dateLabel, projectField);
+    grid.append(kind.closest('.tp-field')!, status.closest('.tp-field')!);
+    if (compact) grid.insertBefore(shortcuts, status.closest('.tp-field'));
+    else grid.after(shortcuts);
+    const planning = group(w.planningOptions, 'planning', work.value().length > 0);
     const planningGrid = el(planning, 'div', 'tp-form-grid');
-    for (const control of [status, appointment, priority, planned])
-      planningGrid.appendChild(control.closest('.tp-field')!);
+    const priorityField = priority.closest('.tp-field')!;
+    if (compact) {
+      planningGrid.append(
+        kind.closest('.tp-field')!,
+        appointment.closest('.tp-field')!,
+        priorityField,
+      );
+      status.closest<HTMLElement>('.tp-field')!.classList.add('tp-task-primary-status');
+    } else {
+      grid.append(appointment.closest('.tp-field')!, priorityField);
+    }
     planning.appendChild(work.box);
     const repeatingGroup = group(w.repeatOptions, 'repeat', !!repeat.value);
-    repeatingGroup.append(repeat.closest('.tp-field')!, editor.box, customLabel, preview);
-    const tracking = group(w.timeTracking, 'tracking', Number(minutes.value) > 0);
+    const repeatGrid = el(repeatingGroup, 'div', 'tp-form-grid');
+    repeatGrid.append(repeatField);
+    if (compact) repeatingGroup.querySelector('h3')?.remove();
+    const tracking = compact
+      ? el(repeatGrid, 'div', 'tp-task-tracking-field')
+      : group(w.timeTracking, 'tracking', Number(minutes.value) > 0);
+    if (compact) tracking.dataset.section = 'tracking';
     tracking.appendChild(minutes.closest('.tp-field')!);
-    const notes = group(
-      w.descriptionAndResult,
-      'description',
-      !!description.value || !!result.value,
-    );
-    notes.append(description.closest('.tp-field')!, result.closest('.tp-field')!);
-    // Type stays in the main form so choosing Contact needs no extra navigation.
-    for (const control of [project, kind, date, due, amount, currency, paymentDate])
-      grid.appendChild(control.closest('.tp-field')!);
+    repeatingGroup.append(editor.box, customLabel, preview);
+    const placeEndDate = () =>
+      (repeat.value ? repeatGrid : compact ? planningGrid : grid).insertBefore(
+        dueLabel,
+        repeat.value
+          ? compact
+            ? tracking
+            : null
+          : compact
+            ? priorityField
+            : appointment.closest('.tp-field'),
+      );
+    placeEndDate();
+    repeat.addEventListener('change', placeEndDate);
+    const notes = group(w.description, 'description', !!description.value);
+    notes.append(description);
+    const subtaskGroup = el(form, 'div', 'tp-task-checklist');
+    subtaskGroup.dataset.section = 'checklist';
+    if (advanced) advanced.before(subtaskGroup);
+    const checklist = this.checklistEditor(subtaskGroup, repeat, !compact, 'checklist');
+    const blockerGroup = el(form, 'div', 'tp-task-checklist');
+    blockerGroup.dataset.section = 'blockers';
+    if (advanced) advanced.before(blockerGroup);
+    const blockers = this.checklistEditor(blockerGroup, repeat, !compact, 'blockers');
+    const updateStatus = () => {
+      const dated = Boolean(
+        parseDate(date.value, this.plugin.settings.dateFormat) ||
+        parseDate(due.value, this.plugin.settings.dateFormat) ||
+        (!repeat.value && work.value().length),
+      );
+      syncDatedStatus(status, dated);
+    };
+    for (const control of [date, due]) control.addEventListener('input', updateStatus);
+    form.addEventListener('change', (event) => {
+      if (event.target !== status) updateStatus();
+    });
+    updateStatus();
     if (this.item?.recurring && !this.item.key) {
       minutes.disabled = true;
       if (status) status.disabled = true;
     }
+    const actions = el(form, 'div', 'tp-modal-actions');
     if (task?.recurrence) {
-      const tools = el(form, 'div', 'tp-series-tools');
       const seriesToggle = button(
-        tools,
+        actions,
         task.seriesEnd || !isActive(task.status) ? w.resume : w.stop,
         () =>
           void this.run(() =>
@@ -457,12 +655,18 @@ export class TaskModal extends BaseModal {
               : this.plugin.service.stopSeries(task.path),
           ),
       );
+      seriesToggle.classList.add('tp-task-series-action');
       stabilizeButton(seriesToggle, [w.stop, w.resume]);
     }
-    const actions = el(form, 'div', 'tp-modal-actions');
     button(actions, w.cancel, () => this.close());
     const save = el(actions, 'button', 'mod-cta', w.save);
     save.type = 'submit';
+    save.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter');
+    form.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing) return;
+      event.preventDefault();
+      if (!save.disabled) form.requestSubmit(save);
+    });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       if (save.disabled) return;
@@ -471,8 +675,11 @@ export class TaskModal extends BaseModal {
         const recurrence = recurrenceValue(repeat.value ? readDate(due) : '');
         const draft: TaskDraft = {
           title: title.value,
-          description: description.value,
-          result: result.disabled ? undefined : result.value,
+          ...(!task || description.value !== initialDescription
+            ? { description: description.value }
+            : {}),
+          checklist: checklist.value(),
+          blockers: blockers.value(),
           status: status.value as Status,
           project: project.value,
           scheduled: readDate(date),
@@ -482,17 +689,12 @@ export class TaskModal extends BaseModal {
             : work.value().length || task?.workDates?.length
               ? work.value()
               : undefined,
-          plannedMinutes: Number(planned.value),
+          ...(!task && this.defaults.plannedMinutes !== undefined
+            ? { plannedMinutes: this.defaults.plannedMinutes }
+            : {}),
           due: recurrence ? '' : readDate(due),
           recurrence,
           kind: kind.value as Kind,
-          ...(kind.value === 'payment'
-            ? {
-                amount: amount.value.trim() ? Number(amount.value) : null,
-                currency: currency.value.trim().toUpperCase(),
-                paidOn: status.value === 'done' ? readDate(paymentDate) : '',
-              }
-            : {}),
           minutes: this.item?.recurring ? task!.minutes : Number(minutes.value),
           priority: priority.value as 'low' | 'normal' | 'high',
         };
@@ -515,94 +717,256 @@ export class TaskModal extends BaseModal {
         save.disabled = false;
       });
     });
-    this.draft = keepFormDraft(
-      this.plugin,
-      form,
-      `form:task:${task?.path ?? `new:${this.defaults.kind || 'task'}`}:${this.item?.key || ''}`,
-      task ? taskDraftBaseline(task, this.item?.key) : '',
-      {
-        title,
-        project,
-        status,
-        kind,
-        priority,
-        date,
-        appointment,
-        due,
-        repeat,
-        custom,
-        planned,
-        minutes,
-        amount,
-        currency,
-        paymentDate,
-        description,
-        result,
-        workDates: work.state,
-        ...editor.controls,
-      },
-      w,
-      () => {
-        editor.refresh();
-        repeating = !!repeat.value;
-        if (repeating) repeatEnd = due.value;
-        else taskDue = due.value;
-        updateRepeat();
-        updatePreview();
-        updatePayment();
-        work.refresh();
-        if (
-          appointment.value ||
-          !['todo', 'backlog'].includes(status.value) ||
-          priority.value !== 'normal' ||
-          Number(planned.value) > 0 ||
-          work.value().length
-        )
-          (planning.parentElement as HTMLDetailsElement).open = true;
-        if (repeat.value) (repeatingGroup.parentElement as HTMLDetailsElement).open = true;
-        if (Number(minutes.value) > 0) (tracking.parentElement as HTMLDetailsElement).open = true;
-        if (description.value || result.value)
-          (notes.parentElement as HTMLDetailsElement).open = true;
-      },
-    );
-    // Description is kept explicitly along with all other editable fields.
     title.focus();
+  }
+  private checklistEditor(
+    parent: HTMLElement,
+    repeat: HTMLSelectElement,
+    showLabel: boolean,
+    kind: ChecklistKind,
+  ) {
+    const { w, item } = this;
+    const blockers = kind === 'blockers';
+    const stepLabel = blockers ? w.blocker : w.checklistStep;
+    const removeLabel = blockers ? w.removeBlocker : w.removeChecklistStep;
+    const section = el(parent, 'fieldset', 'tp-checklist');
+    const legend = el(section, 'legend', showLabel ? '' : 'tp-visually-hidden', w[kind]);
+    const progress = segmentedProgress(
+      section,
+      blockers ? w.openBlockers : w.checklist,
+      0,
+      0,
+      blockers ? 'tp-blocker-progress' : '',
+    );
+    const list = el(section, 'ol', 'tp-checklist-steps');
+    const rows = new Map<
+      HTMLElement,
+      { id: string; title: HTMLTextAreaElement; check: HTMLInputElement }
+    >();
+    const reorder = (row: HTMLElement, handle: HTMLButtonElement) => {
+      let pointer: number | undefined;
+      let target: Element | undefined;
+      let after = false;
+      const clearTarget = () => {
+        target?.classList.remove('tp-drop-before', 'tp-drop-after');
+        target = undefined;
+      };
+      const locateTarget = (event: PointerEvent) => {
+        clearTarget();
+        const hit = list.ownerDocument.elementFromPoint(event.clientX, event.clientY);
+        if (hit?.closest('.tp-checklist-steps') !== list) return;
+        const hovered =
+          hit.closest<HTMLElement>('.tp-checklist-step') ??
+          [...list.children].find((step) => step.getBoundingClientRect().bottom >= event.clientY);
+        if (!hovered || hovered === row) return;
+        const bounds = hovered.getBoundingClientRect();
+        after = event.clientY > bounds.top + bounds.height / 2;
+        if ((after ? hovered.nextElementSibling : hovered.previousElementSibling) === row) return;
+        target = hovered;
+        target.classList.add(after ? 'tp-drop-after' : 'tp-drop-before');
+      };
+      const cancel = () => {
+        pointer = undefined;
+        clearTarget();
+        row.classList.remove('tp-reordering');
+      };
+      handle.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0 || !event.isPrimary || pointer !== undefined) return;
+        event.preventDefault();
+        pointer = event.pointerId;
+        handle.setPointerCapture(pointer);
+        row.classList.add('tp-reordering');
+      });
+      handle.addEventListener('pointermove', (event) => {
+        if (event.pointerId === pointer) locateTarget(event);
+      });
+      handle.addEventListener('pointerup', (event) => {
+        if (event.pointerId !== pointer) return;
+        locateTarget(event);
+        const destination = target;
+        cancel();
+        if (destination) {
+          list.insertBefore(row, after ? destination.nextElementSibling : destination);
+          handle.focus({ preventScroll: true });
+        }
+      });
+      handle.addEventListener('lostpointercapture', cancel);
+      handle.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        event.preventDefault();
+        const up = event.key === 'ArrowUp';
+        const sibling = up ? row.previousElementSibling : row.nextElementSibling;
+        if (!sibling) return;
+        list.insertBefore(row, up ? sibling : sibling.nextElementSibling);
+        handle.focus();
+      });
+    };
+    const canCheck = () => !(item?.recurring && !item.key && repeat.value);
+    const addRow = (step: ChecklistStep) => {
+      const row = el(list, 'li', 'tp-checklist-step');
+      const checkLabel = el(row, 'label', 'tp-checklist-toggle');
+      const check = checklistCheckbox(checkLabel, step.done);
+      check.disabled = !canCheck();
+      row.classList.toggle('tp-checklist-done', check.checked);
+      const title = el(row, 'textarea', 'tp-checklist-title');
+      title.rows = 1;
+      title.value = step.title;
+      title.placeholder = stepLabel;
+      title.setAttribute('aria-label', stepLabel);
+      const remove = iconButton(row, 'x', removeLabel, () => {
+        const next = row.nextElementSibling ?? row.previousElementSibling;
+        rows.delete(row);
+        row.remove();
+        refreshProgress();
+        (next?.querySelector<HTMLTextAreaElement>('textarea') ?? add).focus();
+      });
+      const grip = !blockers ? el(row, 'button', 'tp-checklist-grip') : undefined;
+      if (grip) {
+        grip.type = 'button';
+        setIcon(grip, 'grip-vertical');
+        setTooltip(grip, w.reorderChecklistStep);
+        grip.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+        reorder(row, grip);
+      }
+      const labelStep = () => {
+        check.setAttribute(
+          'aria-label',
+          blockers
+            ? [w.resolveBlocker, title.value.trim()].filter(Boolean).join(' · ')
+            : title.value.trim() || stepLabel,
+        );
+        remove.setAttribute(
+          'aria-label',
+          title.value.trim() ? `${removeLabel} · ${title.value.trim()}` : removeLabel,
+        );
+        grip?.setAttribute(
+          'aria-label',
+          [w.reorderChecklistStep, title.value.trim()].filter(Boolean).join(' · '),
+        );
+      };
+      title.addEventListener('input', () => {
+        labelStep();
+        refreshProgress();
+      });
+      check.addEventListener('change', () => {
+        row.classList.toggle('tp-checklist-done', check.checked);
+        refreshProgress();
+      });
+      title.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' || event.isComposing || event.ctrlKey || event.metaKey) return;
+        event.preventDefault();
+        if (!title.value.trim()) return;
+        const next = row.nextElementSibling?.querySelector<HTMLTextAreaElement>('textarea');
+        if (next) next.focus();
+        else add.focus();
+      });
+      labelStep();
+      rows.set(row, { id: step.id, title, check });
+    };
+    const composer = el(section, 'div', 'tp-checklist-composer');
+    setIcon(el(composer, 'span', 'tp-checklist-composer-icon'), 'plus');
+    composer.firstElementChild!.setAttribute('aria-hidden', 'true');
+    const addLabel = blockers ? w.addBlocker : w.addChecklistStep;
+    const add = input(composer, 'text', '', addLabel);
+    add.setAttribute('aria-label', addLabel);
+    let draftId = crypto.randomUUID();
+    const pending = (): ChecklistStep | undefined => {
+      const title = add.value.trim();
+      return title ? { id: draftId, title, done: false } : undefined;
+    };
+    add.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      const step = pending();
+      if (!step) return;
+      addRow(step);
+      add.value = '';
+      draftId = crypto.randomUUID();
+      refreshProgress();
+    });
+    const initial = item
+      ? occurrenceChecklist(item.task, item.recurring, item.key, kind)
+      : (this.defaults[kind] ?? []);
+    const value = () =>
+      [...list.children]
+        .map((row) => rows.get(row as HTMLElement)!)
+        .map(({ id, title, check }) => ({ id, title: title.value.trim(), done: check.checked }))
+        .filter((step) => step.title);
+    const refreshProgress = () => {
+      const steps = value();
+      legend.classList.toggle('tp-visually-hidden', !showLabel && !steps.length);
+      updateSegmentedProgress(
+        progress,
+        steps.filter((step) => step.done !== blockers).length,
+        steps.length,
+      );
+    };
+    for (const step of initial) addRow(step);
+    refreshProgress();
+    repeat.addEventListener('change', () => {
+      for (const { check } of rows.values()) check.disabled = !canCheck();
+    });
+    return {
+      value: () => {
+        const steps = value();
+        const step = pending();
+        if (step) steps.push(step);
+        return steps;
+      },
+    };
   }
 }
 export class MoveModal extends BaseModal {
   constructor(
     plugin: TinyPlanner,
     readonly item: Occurrence,
+    private readonly planning = false,
   ) {
     super(plugin);
   }
   onOpen(): void {
     super.onOpen();
-    el(this.contentEl, 'h2', '', this.w.reschedule);
-    el(this.contentEl, 'p', '', this.item.task.title);
+    el(this.contentEl, 'h2', '', this.planning ? this.w.planTask : this.w.reschedule);
+    el(this.contentEl, 'p', 'tp-move-task-title', this.item.task.title);
+    const form = el(this.contentEl, 'form', 'tp-move-form');
     const date = dateInput(
-      field(this.contentEl, this.w.date),
+      field(form, this.w.date),
       this.item.date || day(),
       this.plugin.settings.dateFormat,
       this.plugin.settings.language,
     );
-    const actions = el(this.contentEl, 'div', 'tp-modal-actions');
-    button(
-      actions,
-      this.w.today,
-      () => void this.run(() => this.plugin.service.move(this.item, day())),
-    );
-    button(
-      actions,
-      this.w.tomorrow,
-      () => void this.run(() => this.plugin.service.move(this.item, addDays(day(), 1))),
-    );
-    button(
-      actions,
-      this.w.save,
-      () => void this.run(() => this.plugin.service.move(this.item, readDate(date))),
-      'mod-cta',
-    );
+    let deadline: HTMLInputElement | undefined;
+    if (this.planning && !this.item.task.recurrence) {
+      const options = el(form, 'details', 'tp-form-section tp-move-options');
+      el(options, 'summary', '', this.w.due);
+      const label = field(options, this.w.due);
+      label.firstElementChild?.classList.add('tp-visually-hidden');
+      deadline = dateInput(
+        label,
+        '',
+        this.plugin.settings.dateFormat,
+        this.plugin.settings.language,
+      );
+      deadline.setAttribute('aria-label', this.w.due);
+    }
+    const actions = el(form, 'div', 'tp-modal-actions');
+    const move = (getDate: () => string) => {
+      if (save.disabled) return;
+      save.disabled = true;
+      void this.run(() =>
+        this.plugin.service.move(this.item, getDate(), deadline ? readDate(deadline) : undefined),
+      ).finally(() => {
+        save.disabled = false;
+      });
+    };
+    button(actions, this.w.today, () => move(day), 'tp-move-shortcut');
+    button(actions, this.w.tomorrow, () => move(() => addDays(day(), 1)), 'tp-move-shortcut');
+    const save = el(actions, 'button', 'mod-cta', this.planning ? this.w.planTask : this.w.save);
+    save.type = 'submit';
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      move(() => readDate(date));
+    });
   }
 }
 export class CalendarJumpModal extends BaseModal {
@@ -672,17 +1036,21 @@ export class DeleteModal extends BaseModal {
     el(this.contentEl, 'p', '', this.item.task.title);
     el(this.contentEl, 'p', 'tp-muted', this.item.recurring ? this.w.skipText : this.w.deleteText);
     const actions = el(this.contentEl, 'div', 'tp-modal-actions');
+    const remove = (action: () => Promise<void>) => {
+      const controls = [...actions.querySelectorAll('button')];
+      if (controls.some((control) => control.disabled)) return;
+      controls.forEach((control) => (control.disabled = true));
+      void this.run(action).finally(() =>
+        controls.forEach((control) => (control.disabled = false)),
+      );
+    };
     button(actions, this.w.cancel, () => this.close());
     if (this.item.recurring && this.item.key)
-      button(
-        actions,
-        this.w.occurrence,
-        () => void this.run(() => this.plugin.service.skip(this.item)),
-      );
+      button(actions, this.w.occurrence, () => remove(() => this.plugin.service.skip(this.item)));
     button(
       actions,
       this.item.recurring ? this.w.series : this.w.remove,
-      () => void this.run(() => this.plugin.service.trash(this.item.task.path, 'task')),
+      () => remove(() => this.plugin.service.trash(this.item.task.path, 'task')),
       'mod-warning',
     );
   }
@@ -723,75 +1091,71 @@ export class EntityModal extends BaseModal {
     plugin: TinyPlanner,
     readonly type: 'area' | 'project',
     readonly entity?: Area | Project,
+    private readonly focusResult = false,
   ) {
     super(plugin);
   }
   onOpen(): void {
     super.onOpen();
-    el(this.contentEl, 'h2', '', this.type === 'area' ? this.w.area : this.w.project);
-    const form = el(this.contentEl, 'form');
+    const project = this.type === 'project' ? (this.entity as Project | undefined) : undefined;
+    const isGoal = this.type === 'project';
+    if (isGoal) this.modalEl.classList.add('tp-goal-dialog');
+    el(
+      this.contentEl,
+      'h2',
+      '',
+      isGoal ? (project ? this.w.editGoal : this.w.addProject) : this.w.area,
+    );
+    const form = el(this.contentEl, 'form', isGoal ? 'tp-goal-form' : '');
     const title = input(field(form, this.w.title), 'text', this.entity?.title || '');
     title.required = true;
     let area: HTMLSelectElement | undefined;
     let status: HTMLSelectElement | undefined;
     let due: HTMLInputElement | undefined;
-    if (this.type === 'project') {
+    let result: HTMLTextAreaElement | undefined;
+    const initialResult = project?.result ?? '';
+    if (isGoal) {
+      const properties = el(form, 'div', 'tp-form-grid tp-goal-properties');
       area = select(
-        field(form, this.w.area),
+        field(properties, this.w.area),
         [
           ['', this.w.noArea],
           ...this.plugin.repo.snapshot().areas.map((a) => [a.path, a.title] as [string, string]),
         ],
-        (this.entity as Project)?.area || '',
+        project?.area || '',
       );
       status = select(
-        field(form, this.w.status),
+        field(properties, this.w.status),
         STATUSES.map((s) => [s, this.w[s]]),
-        (this.entity as Project)?.status || 'backlog',
+        project?.status || 'backlog',
       );
       due = dateInput(
-        field(form, this.w.due),
-        (this.entity as Project)?.due || '',
+        field(properties, this.w.due),
+        project?.due || '',
         this.plugin.settings.dateFormat,
         this.plugin.settings.language,
       );
+      const outcome = el(form, 'details', 'tp-form-section tp-goal-outcome');
+      outcome.open = this.focusResult || Boolean(initialResult.trim());
+      el(outcome, 'summary', '', this.w.result);
+      result = el(outcome, 'textarea', 'tp-result');
+      result.setAttribute('aria-label', this.w.result);
+      result.value = initialResult;
+      result.rows = 4;
+      result.maxLength = 100000;
+      result.placeholder = this.w.resultHint;
     }
-    const budgetAmount = input(
-      field(form, this.w.monthlyBudget),
-      'number',
-      this.entity?.monthlyBudget == null ? '' : String(this.entity.monthlyBudget),
-    );
-    budgetAmount.dataset.field = 'monthlyBudget';
-    budgetAmount.min = '0';
-    budgetAmount.max = '1000000000000';
-    budgetAmount.step = 'any';
-    const budgetCurrency = input(
-      field(form, this.w.currency),
-      'text',
-      this.entity?.budgetCurrency || 'USD',
-    );
-    budgetCurrency.dataset.field = 'budgetCurrency';
-    budgetCurrency.pattern = '[A-Za-z]{3}';
-    budgetCurrency.maxLength = 3;
-    budgetCurrency.required = true;
-    const budget = el(form, 'details', 'tp-form-section');
-    budget.open = this.entity?.monthlyBudget != null;
-    el(budget, 'summary', '', this.w.budgets);
-    const body = el(budget, 'div', 'tp-form-section-body tp-form-grid');
-    body.append(budgetAmount.closest('.tp-field')!, budgetCurrency.closest('.tp-field')!);
     const actions = el(form, 'div', 'tp-modal-actions');
-    button(actions, this.w.cancel, () => this.close());
     const entity = this.entity;
-    if (entity)
-      button(
-        actions,
-        this.w.remove,
-        () => {
-          this.close();
-          new DeleteEntityModal(this.plugin, this.type, entity).open();
-        },
-        'mod-warning',
-      );
+    const remove = () => {
+      if (!entity) return;
+      this.close();
+      new DeleteEntityModal(this.plugin, this.type, entity).open();
+    };
+    if (entity && isGoal)
+      iconButton(actions, 'trash-2', this.w.deleteProject, remove, 'tp-goal-delete');
+    button(actions, this.w.cancel, () => this.close());
+    if (entity && !isGoal) button(actions, this.w.remove, remove, 'mod-warning');
     const save = el(actions, 'button', 'mod-cta', this.w.save);
     save.type = 'submit';
     form.addEventListener('submit', (e) => {
@@ -799,14 +1163,7 @@ export class EntityModal extends BaseModal {
       if (save.disabled) return;
       save.disabled = true;
       void this.run(async () => {
-        const amount = budgetAmount.value.trim() ? Number(budgetAmount.value) : null;
-        const currency = budgetCurrency.value.trim().toUpperCase();
-        if (amount !== null && (!Number.isFinite(amount) || amount < 0 || amount > 1e12))
-          throw new Error('Invalid budget.');
-        if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Use a three-letter currency code.');
         const fm = {
-          monthlyBudget: amount,
-          budgetCurrency: currency,
           title: title.value.trim(),
           ...(this.type === 'project'
             ? {
@@ -817,36 +1174,35 @@ export class EntityModal extends BaseModal {
             : {}),
         };
         if (!fm.title) throw new Error('A title is required.');
+        const outcome = result?.value;
+        const changedResult = outcome !== undefined && outcome !== initialResult;
+        if (changedResult && outcome.length > 100000)
+          throw new Error('Result must be at most 100000 characters.');
         if (this.entity)
           await this.plugin.service.patch(this.entity.path, (current) => {
             if (current.type !== this.type)
               throw new Error('This note is no longer the same planner type.');
+            if (changedResult) {
+              const live = typeof current.result === 'string' ? current.result : '';
+              if (live !== initialResult && live !== outcome)
+                throw new Error(
+                  'Goal result was changed elsewhere. Reopen the goal and try again.',
+                );
+              if (outcome.trim()) current.result = outcome;
+              else delete current.result;
+            }
             Object.assign(current, fm);
           });
-        else await this.plugin.service.createNote(this.type, title.value, fm);
+        else
+          await this.plugin.service.createNote(this.type, title.value, {
+            ...fm,
+            ...(outcome?.trim() ? { result: outcome } : {}),
+          });
       }).finally(() => {
         save.disabled = false;
       });
     });
-    this.draft = keepFormDraft(
-      this.plugin,
-      form,
-      `form:${this.type}:${this.entity?.path || 'new'}`,
-      this.entity ? JSON.stringify(this.entity) : '',
-      {
-        title,
-        budgetAmount,
-        budgetCurrency,
-        ...(area ? { area } : {}),
-        ...(status ? { status } : {}),
-        ...(due ? { due } : {}),
-      },
-      this.w,
-      () => {
-        if (budgetAmount.value) budget.open = true;
-      },
-    );
-    title.focus();
+    (this.focusResult && result ? result : title).focus();
   }
 }
 export class ImportModal extends BaseModal {
@@ -884,6 +1240,139 @@ export class ImportModal extends BaseModal {
   }
 }
 
+export class PaymentModal extends BaseModal {
+  constructor(
+    plugin: TinyPlanner,
+    private readonly item?: Occurrence,
+    private readonly defaultArea = '',
+    private readonly defaultGoal = '',
+  ) {
+    super(plugin);
+  }
+  onOpen(): void {
+    super.onOpen();
+    const { w, item } = this;
+    const task = item?.task;
+    const { language, dateFormat, expenseCurrency } = this.plugin.settings;
+    const snapshot = this.plugin.repo.snapshot();
+    const projects = [...snapshot.projects].sort((a, b) => this.plugin.compareProjects(a, b));
+    const selectedGoal = task?.project ?? this.defaultGoal;
+    const selectedArea = task?.expenseArea ?? this.defaultArea;
+    el(this.contentEl, 'h2', '', task ? w.editPayment : w.addPayment);
+    const form = el(this.contentEl, 'form', 'tp-payment-form');
+    const title = input(field(form, w.paymentName), 'text', task?.title ?? '');
+    title.maxLength = 1000;
+    title.required = true;
+    const grid = el(form, 'div', 'tp-form-grid');
+    const areas: [string, string][] = snapshot.areas.map((area) => [area.path, area.title]);
+    if (selectedArea && !areas.some(([path]) => path === selectedArea))
+      areas.push([selectedArea, selectedArea]);
+    const goals: [string, string][] = projects.map((project) => [
+      project.path,
+      this.plugin.projectLabel(project),
+    ]);
+    if (selectedGoal && !goals.some(([path]) => path === selectedGoal))
+      goals.push([selectedGoal, w.unresolved + ' · ' + selectedGoal]);
+    const goal = select(field(grid, w.project), [['', w.noProject], ...goals], selectedGoal);
+    const areaField = field(grid, w.area);
+    const area = select(areaField, [['', w.noArea], ...areas], selectedArea);
+    const updateArea = () => {
+      areaField.hidden = projects.some((project) => project.path === goal.value);
+      area.disabled = areaField.hidden;
+    };
+    goal.addEventListener('change', updateArea);
+    updateArea();
+    const price = item ? expenseValue(item) : { currency: expenseCurrency, amount: null };
+    const amount = input(
+      field(grid, `${w.paymentAmount} · ${price.currency}`),
+      'number',
+      price.amount === null ? '' : String(price.amount),
+    );
+    amount.min = '0';
+    amount.max = '1000000000000';
+    amount.step = 'any';
+    amount.required = !task;
+    const state = select(
+      field(grid, w.status),
+      [
+        ['done', w.paymentDone],
+        ['todo', w.pendingPayment],
+        ['failed', w.paymentFailed],
+      ],
+      item && item.status !== 'done' && item.status !== 'failed' ? 'todo' : 'done',
+    );
+    if (item?.status === 'failed') setSelectValue(state, 'failed');
+    const planned = dateInput(field(grid, w.date), item?.date ?? day(), dateFormat, language);
+    if (item?.recurring) {
+      planned.readOnly = true;
+      const picker =
+        planned.parentElement?.querySelector<HTMLButtonElement>('.tp-date-picker-button');
+      if (picker) picker.disabled = true;
+    }
+    const paid = dateInput(
+      field(grid, w.paidOn),
+      (item?.status === 'done'
+        ? item.recurring
+          ? dateKey(
+              task?.occurrences[item.key]?.resolvedOn || task?.occurrences[item.key]?.resolvedAt,
+            )
+          : task?.resolvedOn
+        : day()) || '',
+      dateFormat,
+      language,
+    );
+    const updateDates = () => {
+      paid.disabled = state.value !== 'done';
+      paid.closest<HTMLElement>('.tp-field')!.hidden = paid.disabled;
+      planned.disabled = state.value === 'done';
+      planned.closest<HTMLElement>('.tp-field')!.hidden = planned.disabled;
+    };
+    state.addEventListener('change', updateDates);
+    updateDates();
+    const actions = el(form, 'div', 'tp-modal-actions');
+    if (item)
+      iconButton(actions, 'trash-2', w.remove, () => {
+        this.close();
+        new DeleteModal(this.plugin, item).open();
+      });
+
+    button(actions, w.cancel, () => this.close());
+    const save = el(actions, 'button', 'mod-cta', w.save);
+    save.type = 'submit';
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      save.disabled = true;
+      void this.run(async () => {
+        const status = state.value as Status;
+        const paidOn = status === 'done' ? readDate(paid) : '';
+        const draft: TaskDraft = {
+          title: title.value,
+          kind: 'payment',
+          project: goal.value,
+          expenseArea: areaField.hidden ? '' : area.value,
+          amount: amount.value === '' ? null : Number(amount.value),
+          currency: price.currency,
+          scheduled:
+            status === 'done' || item?.recurring ? (task?.scheduled ?? paidOn) : readDate(planned),
+          due: task?.due ?? '',
+          workDates: task?.workDates,
+          recurrence: task?.recurrence ?? '',
+          priority: task?.priority ?? 'normal',
+          minutes: task?.minutes ?? 0,
+          status,
+          paidOn,
+        };
+        if (item) await this.plugin.service.saveTask(item, draft, item.minutes, status, true);
+        else await this.plugin.service.createTask(draft);
+      }).finally(() => {
+        save.disabled = false;
+      });
+    });
+    title.focus();
+  }
+}
+
 export class SubscriptionModal extends BaseModal {
   constructor(
     plugin: TinyPlanner,
@@ -910,10 +1399,14 @@ export class SubscriptionModal extends BaseModal {
     amount.min = '0';
     amount.max = '1000000000000';
     amount.step = 'any';
-    const currency = input(field(grid, w.currency), 'text', t?.currency || 'USD');
+    const currency = input(
+      field(grid, w.currency),
+      'text',
+      t?.currency || this.plugin.settings.expenseCurrency,
+    );
     currency.required = true;
-    currency.maxLength = 3;
-    currency.pattern = '[A-Za-z]{3}';
+    currency.readOnly = true;
+    currency.dataset.field = 'expenseCurrency';
     const period = select(
       field(grid, w.billingPeriod),
       [
@@ -947,7 +1440,9 @@ export class SubscriptionModal extends BaseModal {
       ],
       t?.subscriptionActive === false ? 'cancelled' : 'active',
     );
-    const description = el(field(form, w.description), 'textarea', 'tp-description');
+    const descriptionField = field(form, w.description);
+    descriptionField.firstElementChild!.classList.add('tp-visually-hidden');
+    const description = el(descriptionField, 'textarea', 'tp-description');
     description.value = t?.description || '';
     description.rows = 5;
     description.maxLength = 100000;
@@ -955,7 +1450,7 @@ export class SubscriptionModal extends BaseModal {
     notes.open = !!description.value;
     el(notes, 'summary', '', w.description);
     const notesBody = el(notes, 'div', 'tp-form-section-body');
-    notesBody.appendChild(description.closest('.tp-field')!);
+    notesBody.append(descriptionField);
     const actions = el(form, 'div', 'tp-modal-actions');
     button(actions, w.cancel, () => this.close());
     const save = el(actions, 'button', 'mod-cta', w.save);
@@ -982,17 +1477,6 @@ export class SubscriptionModal extends BaseModal {
         save.disabled = false;
       });
     });
-    this.draft = keepFormDraft(
-      this.plugin,
-      form,
-      `form:subscription:${t?.path || 'new'}`,
-      t ? taskDraftBaseline(t) : '',
-      { title, amount, currency, period, date, project, active, description },
-      w,
-      () => {
-        if (description.value) notes.open = true;
-      },
-    );
     title.focus();
   }
 }
@@ -1038,8 +1522,8 @@ export class ChargeModal extends BaseModal {
     amount.step = 'any';
     const currency = input(field(grid, w.currency), 'text', t.currency);
     currency.required = true;
-    currency.maxLength = 3;
-    currency.pattern = '[A-Za-z]{3}';
+    currency.readOnly = true;
+    currency.dataset.field = 'expenseCurrency';
     const actions = el(form, 'div', 'tp-modal-actions');
     button(actions, w.cancel, () => this.close());
     const save = el(actions, 'button', 'mod-cta', w.save);

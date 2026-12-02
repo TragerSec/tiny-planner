@@ -327,7 +327,7 @@ const theme = require('./browser-theme.cjs');
           window.tp.view.rebuild();
         });
       }
-      for (const status of ['done', 'failed', 'in-progress', 'backlog', 'todo']) {
+      for (const status of ['done', 'failed', 'in-progress', 'todo']) {
         await page.evaluate(async (status) => {
           const task = window.tp.plugin.repo
             .snapshot()
@@ -472,7 +472,9 @@ const theme = require('./browser-theme.cjs');
         'statistics',
         'subscriptions',
       ]) {
-        await page.locator(`[data-tab=${tab}]`).click();
+        if (tab === 'subscriptions')
+          await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+        else await page.locator(`[data-tab=${tab}]`).click();
         assert.ok(
           await page
             .locator('.tp-host')
@@ -530,7 +532,7 @@ const theme = require('./browser-theme.cjs');
       'rgba(0, 0, 0, 0)',
     );
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator('[data-tab=subscriptions]').click();
+    await page.evaluate(() => window.tp.view.navigate('subscriptions'));
     await page.getByRole('button', { name: 'Подписки', exact: true }).click();
     await page.locator('.tp-subscription-edit').tap();
     const billing = page

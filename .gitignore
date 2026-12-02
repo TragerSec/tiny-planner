@@ -7,7 +7,7 @@ dist/
 data.json
 .perf-work/
 
-# Generated verification artifacts; curated README images remain tracked.
+# Generated verification artifacts.
 docs/screenshots/
 docs/*-current.txt
 docs/*-current.json
@@ -18,3 +18,14 @@ docs/ui-test-results.txt
 # Archive integrity snapshots are generated, not development inputs.
 SHA256SUMS.txt
 SOURCE_SHA256SUMS.txt
+
+# Built for release or local development.
+/main.js
+/docs/images/
+
+.env
+.env.*
+!.env.example
+/*.zip
+/*-Handoff.md
+/*-Session-Context*.md

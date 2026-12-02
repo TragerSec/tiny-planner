@@ -36,12 +36,12 @@ test('recurring in-progress record stays pending and is never fabricated as comp
 });
 test('five workflow counts aggregate unfinished work consistently', () => {
   const tasks = STATUSES.map((status) =>
-    normalizeTask(`${status}.md`, { status, scheduled: '2026-10-01' }),
+    normalizeTask(`${status}.md`, { status, scheduled: status === 'backlog' ? '' : '2026-10-01' }),
   );
   const data = analytics(tasks, [], '2026-10-03', 7);
   assert.deepEqual(data.workflow, { backlog: 1, todo: 1, 'in-progress': 1, done: 1, failed: 1 });
   assert.deepEqual(data.finite, { open: 3, done: 1, failed: 1 });
-  assert.equal(data.overdue, 3);
+  assert.equal(data.overdue, 2);
 });
 test('date formats preserve day/month order and reject impossible dates', () => {
   for (const [format, text] of [
@@ -144,9 +144,9 @@ test('Kanban period boundaries include overdue work, actual completions and expl
     boardItems(tasks, today, scope)
       .map((i) => i.task.path)
       .sort();
-  assert.deepEqual(paths('today'), ['done.md', 'overdue.md', 'today.md']);
-  assert.deepEqual(paths('week'), ['done.md', 'overdue.md', 'sunday.md', 'today.md']);
-  assert.equal(paths('month').length, 5);
+  assert.deepEqual(paths('today'), ['done.md', 'overdue.md', 'today.md', 'undated.md']);
+  assert.deepEqual(paths('week'), ['done.md', 'overdue.md', 'sunday.md', 'today.md', 'undated.md']);
+  assert.equal(paths('month').length, 6);
   assert.deepEqual(paths('undated'), ['undated.md']);
   assert.equal(paths('all').length, 8);
 });

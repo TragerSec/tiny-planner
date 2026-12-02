@@ -3,14 +3,7 @@ const http = require('node:http');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const { build } = require('esbuild');
-let chromium;
-try {
-  ({ chromium } = require('playwright'));
-} catch {
-  ({ chromium } = require(
-    path.join(process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES || '', 'playwright'),
-  ));
-}
+const { chromium } = require('playwright');
 const root = path.join(__dirname, '..');
 const theme = require('./browser-theme.cjs');
 (async () => {
@@ -81,16 +74,19 @@ const theme = require('./browser-theme.cjs');
       );
     };
     const revealField = async (control) => {
-      const details = control.locator(
-        'xpath=ancestor::details[contains(@class,"tp-form-section")]',
-      );
-      if ((await details.count()) && !(await details.evaluate((n) => n.open)))
-        await details.locator(':scope > summary').click();
+      await control.evaluate((node) => {
+        for (let parent = node.parentElement; parent; parent = parent.parentElement)
+          if (parent.matches('details.tp-form-section')) parent.open = true;
+      });
     };
     const revealSection = async (surface, section) => {
       const details = surface.locator(`.tp-modal [data-section=${section}]`);
-      if ((await details.count()) && !(await details.evaluate((n) => n.open)))
-        await details.locator(':scope > summary').click();
+      if (await details.count()) {
+        await revealField(details);
+        await details.evaluate((node) => {
+          if (node.matches('details')) node.open = true;
+        });
+      }
     };
     const capture = async (name) => {
       // Optional diagnostics only; all behavior assertions still run.
@@ -227,7 +223,9 @@ const theme = require('./browser-theme.cjs');
             'statistics',
             'manualTab',
           ]) {
-            await page.locator(`[data-tab="${tab}"]`).click();
+            if (tab === 'subscriptions')
+              await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+            else await page.locator(`[data-tab="${tab}"]`).click();
             await page.locator('.tp-sidebar-bottom').scrollIntoViewIfNeeded();
             const footer = await page.locator('.tp-sidebar-bottom').boundingBox();
             assert.ok(
@@ -254,7 +252,9 @@ const theme = require('./browser-theme.cjs');
                 .evaluate((n) => !/auto|scroll/.test(getComputedStyle(n).overflowY)),
             );
             assert.equal(
-              await page.locator(`[data-tab="${tab}"]`).getAttribute('aria-current'),
+              await page
+                .locator(`[data-tab="${tab === 'subscriptions' ? 'statistics' : tab}"]`)
+                .getAttribute('aria-current'),
               'true',
             );
             assert.ok(
@@ -266,6 +266,45 @@ const theme = require('./browser-theme.cjs');
         await page.locator('[data-tab="today"]').click();
       },
     );
+    await check('task subtasks can be edited, checked and reopened from the card', async () => {
+      const title = 'Arrange medical insurance';
+      await page.locator('[data-tab=today]').click();
+      await page.getByRole('button', { name: 'Добавить задачу', exact: true }).first().click();
+      const modal = page.locator('.tp-modal');
+      await modal.locator('input[type="text"]').first().fill(title);
+      await revealSection(page, 'checklist');
+      const add = modal.getByRole('textbox', { name: 'Добавить подзадачу' });
+      await add.fill('Compare providers');
+      await add.press('Enter');
+      await add.fill('Choose a doctor');
+      const steps = modal.locator('.tp-checklist-step');
+      await steps.nth(0).getByRole('checkbox').check();
+      await modal.locator('button[type="submit"]').click();
+      const card = page
+        .locator('.tp-task')
+        .filter({ has: page.getByRole('button', { name: title, exact: true }) });
+      assert.equal(
+        await card.locator('.tp-checklist-progress').getAttribute('title'),
+        'Подзадачи · 1/2',
+      );
+      assert.notEqual(await card.getAttribute('data-status'), 'done');
+      await card.getByRole('button', { name: title, exact: true }).click();
+      assert.equal(await steps.nth(0).getByRole('checkbox').isChecked(), true);
+      await steps
+        .nth(1)
+        .getByRole('button', { name: /Удалить подзадачу/ })
+        .click();
+      await modal.locator('button[type="submit"]').click();
+      assert.equal(
+        await card.locator('.tp-checklist-progress').getAttribute('title'),
+        'Подзадачи · 1/1',
+      );
+      await page.evaluate(async (title) => {
+        const { plugin } = window.tp;
+        const task = plugin.repo.snapshot().tasks.find((t) => t.title === title);
+        await plugin.service.trash(task.path);
+      }, title);
+    });
     await check(
       'recurrence end can be created, edited, cleared and undone with calendar boundaries',
       async () => {
@@ -279,7 +318,18 @@ const theme = require('./browser-theme.cjs');
           .locator('.tp-modal select')
           .filter({ has: page.locator('option[value="FREQ=DAILY"]') });
         await revealField(repeat);
-        await repeat.selectOption('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
+        const repeatField = page.locator('.tp-repeat-field');
+        await repeatField.locator('.tp-select-trigger').click();
+        const selected = repeatField.locator('[role="option"][aria-selected="true"]');
+        assert.equal(await selected.count(), 1);
+        await page.waitForFunction(() => {
+          const option = document.querySelector(
+            '.tp-repeat-field [role="option"][aria-selected="true"]',
+          );
+          return option && getComputedStyle(option, '::after').position === 'absolute';
+        });
+        await repeatField.getByRole('option', { name: 'По будням', exact: true }).click();
+        assert.equal(await repeat.inputValue(), 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
         await page.locator('.tp-modal .tp-date').first().fill('02.10.2026');
         assert.equal(await page.locator('.tp-repeat-until').isEnabled(), true);
         await page.locator('.tp-repeat-until').fill('06.10.2026');
@@ -540,10 +590,35 @@ const theme = require('./browser-theme.cjs');
         .locator('.tp-project')
         .evaluateAll((nodes) => nodes.every((n) => getComputedStyle(n).height !== '500px'));
       assert.equal(all, true);
+      const area = page.locator('.tp-area').filter({
+        has: page.getByRole('button', { name: 'Home', exact: true }),
+      });
+      const toggle = area.locator('.tp-area-toggle');
+      const goal = area.locator('.tp-project-summary');
+      const goalTask = area.getByRole('button', { name: 'Take out the trash', exact: true });
+      const otherGoal = page.locator('.tp-project-summary').filter({ hasText: 'Website launch' });
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+      assert.equal(
+        await toggle.getAttribute('aria-controls'),
+        await area.locator('.tp-area-goals').getAttribute('id'),
+      );
+      await goal.press('Space');
+      await goalTask.waitFor({ state: 'visible' });
+      await toggle.press('Enter');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      assert.equal(await goal.isVisible(), false);
+      assert.equal(await otherGoal.isVisible(), true);
+      await page.evaluate(() => window.tp.view.rebuild());
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      await toggle.click();
+      await goalTask.waitFor({ state: 'visible' });
+      await goal.click();
+      assert.equal(await goalTask.isVisible(), false);
     });
     await capture('projects-desktop.png');
-    await page.locator('[data-tab="statistics"]').click();
-    await check('navigation uses flat controls with a theme-colored active indicator', async () => {
+    await page.locator('[data-tab=statistics]').click();
+    await page.locator('[data-stats-mode=business]').click();
+    await check('navigation uses straight edges and the host accent', async () => {
       await page.mouse.move(0, 0);
       const active = await page.locator('.tp-nav-button[aria-current="true"]').evaluate((n) => ({
         radius: getComputedStyle(n).borderRadius,
@@ -553,8 +628,18 @@ const theme = require('./browser-theme.cjs');
       }));
       assert.equal(active.radius, '2px');
       assert.equal(active.shadow, 'none');
-      assert.equal(active.background, 'rgba(0, 0, 0, 0)');
+      assert.notEqual(active.background, 'rgba(0, 0, 0, 0)');
       assert.equal(active.border, '2px');
+      const colors = await page
+        .locator('.tp-nav-icon svg')
+        .evaluateAll((icons) => icons.map((icon) => getComputedStyle(icon).color));
+      assert.equal(new Set(colors).size, 1);
+      assert.equal(
+        colors[0],
+        await page
+          .locator('.tp-nav-button[aria-current="true"]')
+          .evaluate((node) => getComputedStyle(node).borderInlineStartColor),
+      );
       assert.equal(await page.locator('.tp-nav-group').count(), 4);
     });
     await check('task description stores a multiline list without executing HTML', async () => {
@@ -578,11 +663,7 @@ const theme = require('./browser-theme.cjs');
     await check('Kanban supports dropdown, native drag and Undo across five columns', async () => {
       assert.equal(await page.locator('.tp-board-column').count(), 5);
       const card = () => page.locator('.tp-board-card[data-path="Planner/Tasks/copy.md"]');
-      await card().locator('select').selectOption('backlog');
-      await page.waitForFunction(
-        () =>
-          !!document.querySelector('[data-status="backlog"] [data-path="Planner/Tasks/copy.md"]'),
-      );
+      assert.equal(await card().locator('option[value=backlog]').count(), 0);
       await card().locator('select').selectOption('in-progress');
       await page.waitForFunction(
         () =>
@@ -609,10 +690,10 @@ const theme = require('./browser-theme.cjs');
       );
       await capture('kanban-desktop.png');
     });
-    await check('Kanban status accents follow all five changes and keyboard Undo', async () => {
+    await check('Kanban status accents follow dated task changes and keyboard Undo', async () => {
       const card = page.locator('.tp-board-card[data-path="Planner/Tasks/copy.md"]');
       const colors = new Set();
-      for (const status of ['backlog', 'todo', 'in-progress', 'done', 'failed']) {
+      for (const status of ['todo', 'in-progress', 'done', 'failed']) {
         await card.locator('select').selectOption(status);
         await page.waitForFunction(
           (status) =>
@@ -623,7 +704,7 @@ const theme = require('./browser-theme.cjs');
         colors.add(await card.evaluate((n) => getComputedStyle(n).borderInlineStartColor));
         assert.equal(await card.locator('select').inputValue(), status);
       }
-      assert.equal(colors.size, 5);
+      assert.equal(colors.size, 4);
       await page.locator('button[aria-label="Отменить действие"]').focus();
       await page.keyboard.press('Enter');
       await page.waitForFunction(
@@ -671,7 +752,7 @@ const theme = require('./browser-theme.cjs');
         assert.equal(await color('2026-10-02'), 'rgb(64, 231, 155)');
         assert.equal(await color('2026-10-04'), original);
         assert.equal(
-          await occurrence('2026-10-03').locator('.tp-workflow-label').textContent(),
+          await occurrence('2026-10-03').locator('.tp-check').getAttribute('aria-description'),
           'Не выполнено',
         );
         for (const date of ['2026-10-03', '2026-10-02']) {
@@ -703,7 +784,7 @@ const theme = require('./browser-theme.cjs');
             description: 'Краткое описание\n- [ ] Проверить',
             status,
             project: '',
-            scheduled: `2026-10-0${i + 2}`,
+            scheduled: status === 'backlog' ? '' : `2026-10-0${i + 2}`,
             due: '',
             resolvedOn: ['done', 'failed'].includes(status) ? '2026-10-02' : '',
             recurrence: '',
@@ -741,7 +822,9 @@ const theme = require('./browser-theme.cjs');
               await setViewport({ width, height: 1050 });
               const palette = [];
               for (const tab of ['kanban', 'calendar']) {
-                await page.locator(`[data-tab="${tab}"]`).click();
+                if (tab === 'subscriptions')
+                  await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+                else await page.locator(`[data-tab="${tab}"]`).click();
                 const selector = tab === 'kanban' ? '.tp-board-card' : '.tp-day .tp-task';
                 const data = await page.locator(selector).evaluateAll((nodes) => {
                   const lum = (color) => {
@@ -768,13 +851,14 @@ const theme = require('./browser-theme.cjs');
                       titleContrast: ratio(getComputedStyle(title).color, bg),
                       label:
                         n.querySelector('select')?.selectedOptions[0]?.textContent ||
-                        n.querySelector('.tp-workflow-label')?.textContent,
+                        n.querySelector('.tp-check')?.getAttribute('aria-description'),
                       flat: s.backgroundColor === 'rgba(0, 0, 0, 0)',
                     };
                   });
                 });
-                assert.equal(data.length, 5);
-                assert.equal(new Set(data.map((n) => n.color)).size, 5);
+                const shown = tab === 'kanban' ? 5 : 4;
+                assert.equal(data.length, shown);
+                assert.equal(new Set(data.map((n) => n.color)).size, shown);
                 for (const n of data) {
                   assert.ok(
                     n.markerContrast >= 3,
@@ -785,11 +869,7 @@ const theme = require('./browser-theme.cjs');
                     `${tab} ${n.status}: title contrast ${n.titleContrast}`,
                   );
                   assert.ok(n.label);
-                  assert.equal(
-                    n.flat,
-                    tab === 'kanban',
-                    'Only calendar cards receive the subtle reference surface',
-                  );
+                  assert.equal(n.flat, false);
                 }
                 palette.push(data.map((n) => [n.status, n.color]).sort());
                 assert.ok(
@@ -805,7 +885,10 @@ const theme = require('./browser-theme.cjs');
                   await page.locator('.tp-day-today').scrollIntoViewIfNeeded();
                 await capture(`${tab}-palette-${light ? 'light' : 'dark'}-${width}.png`);
               }
-              assert.deepEqual(palette[0], palette[1]);
+              assert.deepEqual(
+                palette[0].filter(([status]) => status !== 'backlog'),
+                palette[1],
+              );
             }
           }
         } finally {
@@ -860,11 +943,15 @@ const theme = require('./browser-theme.cjs');
         await capture('task-description-' + format + '.png');
         await page.locator('.tp-modal button[type="submit"]').click();
         await page.waitForFunction(() => !document.querySelector('.tp-modal'));
-        await page.locator('[data-tab="statistics"]').click();
+        await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
+        const daily = page.locator('.tp-activity .tp-activity-details');
+        await daily.locator('summary').click();
         assert.equal(
           await page.locator('.tp-activity-details tbody th').first().textContent(),
           format === 'dmy' ? '31.10.2026' : format === 'mdy' ? '10/31/2026' : '2026-10-31',
         );
+        await daily.locator('summary').click();
         assert.equal(await page.locator('.tp-header time.tp-header-date').textContent(), expected);
         await page.locator('[data-tab="kanban"]').click();
       }
@@ -872,7 +959,8 @@ const theme = require('./browser-theme.cjs');
         window.tp.plugin.settings.dateFormat = 'dmy';
         window.tp.view.rebuild();
       });
-      await page.locator('[data-tab="statistics"]').click();
+      await page.locator('[data-tab=statistics]').click();
+      await page.locator('[data-stats-mode=business]').click();
     });
     await check('project editor and quick capture expose five shared workflow states', async () => {
       await page.locator('[data-tab="projects"]').click();
@@ -908,17 +996,18 @@ const theme = require('./browser-theme.cjs');
     await check(
       'subscription form creates a priced annual expense without task controls',
       async () => {
-        await page.locator('[data-tab="subscriptions"]').click();
+        await page.evaluate(() => window.tp.view.navigate('subscriptions'));
         await page.locator('[data-expense-mode=subscriptions]').click();
         assert.ok(await page.locator('.tp-quick').isHidden());
         assert.equal(
           await page.locator('.tp-subscription-summary h2').textContent(),
           'Стоимость подписок в месяц',
         );
+        await page.evaluate(() => (window.tp.plugin.settings.expenseCurrency = 'EUR'));
         await page.getByRole('button', { name: 'Добавить подписку', exact: true }).click();
         await page.locator('.tp-modal input[type=text]').nth(0).fill('QA Annual');
         await page.locator('.tp-modal input[type=number]:visible').fill('120');
-        await page.locator('.tp-modal input[type=text]').nth(1).fill('EUR');
+        assert.equal(await page.locator('[data-field=expenseCurrency]').inputValue(), 'EUR');
         await page.locator('.tp-modal select').nth(0).selectOption('yearly');
         await capture('subscription-form.png');
         await page.locator('.tp-modal button[type=submit]').click();
@@ -968,7 +1057,7 @@ const theme = require('./browser-theme.cjs');
           window.tp.plugin.repo.snapshot = () => ({ ...snap, tasks });
         });
         await page.locator('[data-tab="kanban"]').click();
-        assert.equal(await page.locator('.tp-board-card').count(), 0);
+        assert.equal(await page.locator('.tp-board-card').count(), 12);
         await page.locator('[data-board-scope]').selectOption('undated');
         assert.equal(await page.locator('.tp-board-card').count(), 12);
         assert.equal(await page.locator('.tp-board-pager small').textContent(), '1 / 9');
@@ -989,7 +1078,7 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await check(
-      'Kanban period change retains project filters and offers dated creation in the selected column',
+      'Kanban period change retains project filters and offers undated creation in Backlog',
       async () => {
         await page.locator('[data-board-scope]').selectOption('week');
         await page.locator('.tp-board-heading button').first().click();
@@ -997,13 +1086,14 @@ const theme = require('./browser-theme.cjs');
           .locator('.tp-modal select')
           .filter({ has: page.locator('option[value=backlog]') });
         assert.equal(await status.inputValue(), 'backlog');
-        assert.equal(await page.locator('.tp-modal .tp-date').first().inputValue(), '02.10.2026');
+        assert.equal(await page.locator('.tp-modal .tp-date').first().inputValue(), '');
         await page.getByRole('button', { name: 'Отмена', exact: true }).click();
         for (const scope of ['today', 'month', 'all', 'week']) {
           await page.locator('[data-board-scope]').selectOption(scope);
           assert.equal(await page.locator('.tp-board-column').count(), 5);
         }
-        await page.locator('[data-tab="statistics"]').click();
+        await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
         assert.equal(await page.locator('[data-metric="tasks"] strong').textContent(), '9');
       },
     );
@@ -1238,7 +1328,7 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await capture('today-mobile.png');
-    await page.locator('[data-tab="subscriptions"]').click();
+    await page.evaluate(() => window.tp.view.navigate('subscriptions'));
     await check('mobile subscriptions and payment form fit a 320px viewport', async () => {
       await page.locator('[data-expense-mode=subscriptions]').click();
       await setViewport({ width: 320, height: 844 });
@@ -1477,8 +1567,9 @@ const theme = require('./browser-theme.cjs');
         await setViewport({ width: 1440, height: 1050 });
         await page.locator('[data-tab=today]').click();
         await page.getByRole('button', { name: 'Добавить задачу', exact: true }).first().click();
-        const controls = page.locator('.tp-modal .tp-date-control');
-        await controls.first().locator('.tp-date-picker-button').click();
+        const scheduledPicker = page.locator('.tp-task-date-field .tp-date-picker-button');
+        const repeatPicker = page.locator('[data-section=repeat] .tp-date-picker-button');
+        await scheduledPicker.click();
         const popup = page.locator('.tp-picker-popup:popover-open');
         assert.equal(await popup.count(), 1);
         await popup.locator('[data-picker-control=year]').selectOption('2027');
@@ -1497,14 +1588,14 @@ const theme = require('./browser-theme.cjs');
           .filter({ has: page.locator('option[value="FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"]') });
         await revealField(repeat);
         await repeat.selectOption('FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
-        await controls.nth(1).locator('.tp-date-picker-button').click();
+        await repeatPicker.click();
         await page.locator('.tp-picker-popup:popover-open [data-picker-day="2026-10-09"]').click();
         assert.equal(await page.locator('.tp-repeat-until').inputValue(), '09.10.2026');
-        await controls.nth(1).locator('.tp-date-picker-button').click();
+        await repeatPicker.click();
         await page.getByRole('button', { name: 'Очистить дату', exact: true }).click();
         assert.equal(await page.locator('.tp-repeat-until').inputValue(), '');
         await setViewport({ width: 320, height: 844 });
-        await controls.first().locator('.tp-date-picker-button').click();
+        await scheduledPicker.click();
         const bounds = await page.locator('.tp-picker-popup:popover-open').evaluate((n) => ({
           left: n.getBoundingClientRect().left,
           right: n.getBoundingClientRect().right,
@@ -1519,6 +1610,16 @@ const theme = require('./browser-theme.cjs');
             bounds.bottom <= 844 &&
             bounds.overflow <= 1,
         );
+        const yearFits = await popup
+          .locator('[data-picker-control=year] + button .tp-select-value')
+          .evaluate(
+            (node) =>
+              /^\d{4}$/.test(node.textContent) &&
+              node.scrollWidth <= node.clientWidth + 1 &&
+              node.getClientRects().length === 1 &&
+              getComputedStyle(node).whiteSpace === 'nowrap',
+          );
+        assert.ok(yearFits, 'The entire four-digit year fits on one line');
         await page.screenshot({ path: path.join(root, 'docs/screenshots/date-picker-mobile.png') });
         await page.keyboard.press('ArrowRight');
         assert.equal(
@@ -1527,7 +1628,7 @@ const theme = require('./browser-theme.cjs');
         );
         await page.keyboard.press('Enter');
         assert.equal(await page.locator('.tp-modal .tp-date').first().inputValue(), '08.10.2026');
-        await controls.first().locator('.tp-date-picker-button').click();
+        await scheduledPicker.click();
         await page.keyboard.press('Escape');
         assert.equal(await page.locator('.tp-picker-popup:popover-open').count(), 0);
         assert.equal(
@@ -1561,7 +1662,7 @@ const theme = require('./browser-theme.cjs');
             r.style.setProperty('--background-secondary', dark ? '#101010' : '#f6f7f9');
             r.style.setProperty('--text-normal', dark ? '#dddddd' : '#252933');
           }, dark);
-          await page.getByRole('button', { name: 'Новый проект', exact: true }).click();
+          await page.getByRole('button', { name: 'Новая цель', exact: true }).click();
           const options = await page
             .locator('.tp-modal select')
             .first()
@@ -1636,12 +1737,14 @@ const theme = require('./browser-theme.cjs');
           'subscriptions',
           'statistics',
         ]) {
-          await page.locator('[data-tab=' + tab + ']').click();
+          if (tab === 'subscriptions')
+            await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+          else await page.locator('[data-tab=' + tab + ']').click();
           assert.equal(await page.locator('.tp-help, .tp-board-help, .tp-tagline').count(), 0);
         }
         assert.equal(await page.locator('[data-tab]').last().getAttribute('data-tab'), 'manualTab');
         await page.locator('[data-tab=manualTab]').click();
-        assert.match(await page.locator('.tp-manual').textContent(), /Сфера → проект → задача/);
+        assert.match(await page.locator('.tp-manual').textContent(), /Сфера → цель → задача/);
         assert.match(await page.locator('.tp-manual').textContent(), /Автор: TragerSec/);
         assert.ok(
           (await page.locator('.tp-manual').textContent()).includes(
@@ -1661,7 +1764,7 @@ const theme = require('./browser-theme.cjs');
           window.tp.view.rebuild();
         });
         assert.equal(await page.locator('[data-tab=manualTab]').textContent(), 'Guide');
-        assert.match(await page.locator('.tp-manual').textContent(), /Area → project → task/);
+        assert.match(await page.locator('.tp-manual').textContent(), /Area → goal → task/);
         await page.evaluate(() => {
           window.tp.plugin.settings.language = 'ru';
           window.tp.view.rebuild();
@@ -1720,7 +1823,8 @@ const theme = require('./browser-theme.cjs');
             );
             assert.equal(await page.locator('.tp-modal .tp-time-control:visible').count(), 1);
             for (const control of controls) {
-              assert.equal(control.height, 36);
+              assert.equal(control.height, width <= 600 ? 44 : 36);
+              assert.equal(control.inputHeight, control.height - 2);
               assert.ok(control.buttonFits);
               assert.ok(control.left >= 0 && control.right <= width);
               assert.equal(control.background, dark ? 'rgb(16, 16, 16)' : 'rgb(246, 247, 249)');
@@ -1780,37 +1884,53 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await check(
-      'calendar markers share the first title line and guide chapters have dividers, headings and working contents',
+      'calendar markers stay clear of wrapped titles and guide chapters have dividers, headings and working contents',
       async () => {
         await setViewport({ width: 1440, height: 1050 });
         await page.locator('[data-tab=calendar]').click();
-        const badge = page.locator('.tp-day .tp-priority').first();
-        assert.equal(await badge.locator('xpath=..').getAttribute('class'), 'tp-task-heading');
-        assert.equal(await page.locator('.tp-task-meta .tp-priority').count(), 0);
-        const position = await badge.evaluate((n) => {
-          const h = n.parentElement.getBoundingClientRect(),
-            b = n.getBoundingClientRect(),
-            t = n.parentElement.querySelector('.tp-task-title').getBoundingClientRect();
-          return {
-            offset: b.top - t.top,
-            right: h.right - b.right,
-            separation: b.left - t.right,
-          };
+        const extra = await page.evaluate(async () => {
+          if (document.querySelector('.tp-day .tp-priority')) return '';
+          const { plugin, view } = window.tp;
+          const file = await plugin.service.createTask({
+            title: 'Guide priority fixture',
+            scheduled: '2026-10-02',
+            priority: 'high',
+            due: '',
+            project: '',
+            kind: 'task',
+            recurrence: '',
+            minutes: 0,
+          });
+          view.month = '2026-10-01';
+          view.calendarView = 'month';
+          view.rebuild();
+          return file.path;
         });
+        const badge = page.locator('.tp-day .tp-priority').first();
+        assert.equal(
+          await badge.locator('xpath=..').getAttribute('class'),
+          'tp-calendar-card-rail',
+        );
+        assert.equal(await page.locator('.tp-task-meta .tp-priority').count(), 0);
         assert.ok(
-          position.offset >= 0 &&
-            position.offset <= 4 &&
-            position.right >= -1 &&
-            position.separation >= -1,
+          await badge.evaluate((icon) => {
+            const b = icon.getBoundingClientRect();
+            const check = icon.parentElement.querySelector('.tp-check').getBoundingClientRect();
+            return (
+              b.top >= check.bottom &&
+              Math.abs(b.left + b.width / 2 - check.left - check.width / 2) < 1
+            );
+          }),
         );
         await badge.scrollIntoViewIfNeeded();
         await badge
           .locator('xpath=ancestor::*[contains(@class, "tp-day")][1]')
           .screenshot({ path: path.join(root, 'docs/screenshots/priority-title-cell.png') });
+        if (extra) await page.evaluate(async (path) => window.tp.plugin.service.trash(path), extra);
         await page.locator('[data-tab=manualTab]').click();
-        assert.equal(await page.locator('.tp-manual-divider').count(), 12);
-        assert.equal(await page.locator('.tp-manual-heading').count(), 13);
-        assert.equal(await page.locator('.tp-manual-link').count(), 13);
+        assert.equal(await page.locator('.tp-manual-divider').count(), 10);
+        assert.equal(await page.locator('.tp-manual-heading').count(), 11);
+        assert.equal(await page.locator('.tp-manual-link').count(), 11);
         for (const width of [1440, 320]) {
           await setViewport({ width, height: 1050 });
           const headings = await page.locator('.tp-manual-heading').evaluateAll((nodes) =>
@@ -1822,7 +1942,7 @@ const theme = require('./browser-theme.cjs');
           );
           assert.ok(
             headings.every(
-              (h) => h.weight === 500 && h.border === 0 && h.font.includes('monospace'),
+              (h) => h.weight === 500 && h.border === 0 && h.font.includes('system-ui'),
             ),
           );
           assert.ok(
@@ -1852,7 +1972,7 @@ const theme = require('./browser-theme.cjs');
         try {
           await page.locator('[data-tab=manualTab]').click();
           assert.equal(await page.locator('.tp-manual-contents').getAttribute('aria-label'), null);
-          assert.equal(await page.locator('ol.tp-manual-links a').count(), 13);
+          assert.equal(await page.locator('ol.tp-manual-links a').count(), 11);
           for (const width of [1440, 390, 320]) {
             await setViewport({ width, height: 1050 });
             const links = await page.locator('.tp-manual-link').evaluateAll((nodes) =>
@@ -1913,7 +2033,8 @@ const theme = require('./browser-theme.cjs');
               window.tp.view.rebuild();
             }, language);
             await page.locator('[data-tab=today]').click();
-            await page.locator('[data-quick-options]').click();
+            const toggle = page.locator('[data-quick-options]');
+            if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
             const project = page.locator('.tp-quick select').first();
             await project.selectOption('');
             for (const width of [1440, 750, 390, 320]) {
@@ -1933,7 +2054,7 @@ const theme = require('./browser-theme.cjs');
                     24,
                 };
               });
-              assert.equal(geometry.text, language === 'ru' ? 'Без проекта' : 'No project');
+              assert.equal(geometry.text, language === 'ru' ? 'Без цели' : 'No goal');
               assert.ok(geometry.textWidth <= geometry.available, JSON.stringify(geometry));
               assert.ok(
                 await page.evaluate(
@@ -1947,7 +2068,7 @@ const theme = require('./browser-theme.cjs');
             }
             assert.match(
               await project.getAttribute('title'),
-              language === 'ru' ? /Проект новой задачи/ : /Project for the new task/,
+              language === 'ru' ? /Цель новой задачи/ : /Goal for the new task/,
             );
           }
         } finally {
@@ -1969,7 +2090,7 @@ const theme = require('./browser-theme.cjs');
           const snap = window.tp.subscriptionSnapshot(),
             base = snap.tasks.find((t) => t.kind !== 'subscription');
           const values = [
-            ['HackTheBox', 7, 'EUR', 'monthly', true, '2026-08-01'],
+            ['Learning lab', 7, 'EUR', 'monthly', true, '2026-08-01'],
             ['HTB Labs', 18, 'EUR', 'monthly', true, ''],
             ['Mobile Phone', 1000, 'RUR', 'monthly', true, ''],
             ['Cancelled annual service with a long title', 120, 'EUR', 'yearly', false, ''],
@@ -2001,7 +2122,7 @@ const theme = require('./browser-theme.cjs');
           content: '.tp-host, .tp-host :is(button,input,select) {font-family:monospace;}',
         });
         try {
-          await page.locator('[data-tab=subscriptions]').click();
+          await page.evaluate(() => window.tp.view.navigate('subscriptions'));
           await page.locator('[data-expense-mode=subscriptions]').click();
           const scope = page.locator('.tp-subscription-summary select');
           await scope.selectOption('all');
@@ -2120,7 +2241,7 @@ const theme = require('./browser-theme.cjs');
             make('Done untimed', 'done', ''),
             make('Done late', 'done', '21:00'),
             make('Failed work', 'failed', '10:00'),
-            make('YouTube Premium', 'todo', '', {
+            make('Video archive', 'todo', '', {
               kind: 'subscription',
               scheduled: '2026-10-01',
               amount: 14,
@@ -2179,7 +2300,7 @@ const theme = require('./browser-theme.cjs');
               );
               assert.match(
                 await page.locator('[data-day="2026-11-01"] .tp-calendar-payment').textContent(),
-                /YouTube Premium.*14/,
+                /Video archive.*14/,
               );
               const titles = await cell.locator('.tp-task-title').evaluateAll((nodes) =>
                 nodes.map((n) => ({
@@ -2209,14 +2330,9 @@ const theme = require('./browser-theme.cjs');
                 await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
               );
               await cell.scrollIntoViewIfNeeded();
-              await cell.locator('.tp-task').first().hover();
-              assert.equal(
-                await cell
-                  .locator('.tp-task-actions')
-                  .first()
-                  .evaluate((n) => getComputedStyle(n).opacity),
-                '1',
-              );
+              const firstCard = cell.locator('.tp-task').first();
+              await firstCard.locator('.tp-card-menu-toggle').click();
+              assert.ok(await firstCard.locator('.tp-task-actions').isVisible());
               await page.locator('[data-tab=kanban]').click();
               await page.locator('[data-board-scope]').selectOption('all');
               const boardTitle = page
@@ -2248,7 +2364,8 @@ const theme = require('./browser-theme.cjs');
       async () => {
         await setViewport({ width: 1440, height: 1050 });
         await page.locator('[data-tab=statistics]').click();
-        assert.equal(await page.locator('.tp-workflow-ring').count(), 1);
+        await page.locator('[data-stats-mode=business]').click();
+        assert.equal(await page.locator('.tp-workflow-stat').count(), 5);
         assert.equal(await page.locator('.tp-time-chart').count(), 1);
         assert.equal(await page.locator('.tp-project-details').evaluate((n) => n.open), false);
         assert.ok(
@@ -2262,7 +2379,7 @@ const theme = require('./browser-theme.cjs');
           await setViewport({ width, height: 1050 });
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
           const chart = page.locator('.tp-time-chart').first();
-          assert.equal(await chart.getAttribute('role'), 'img');
+          assert.equal(await chart.getAttribute('role'), 'group');
           assert.ok(await chart.getAttribute('aria-label'));
         }
       },
@@ -2296,6 +2413,7 @@ const theme = require('./browser-theme.cjs');
           }, language);
           await page.locator('[data-tab=calendar]').click();
           const late = page.locator('.tp-task[data-path="Planner/Tasks/late-color.md"]').first();
+          await late.locator('.tp-card-menu-toggle').click();
           assert.equal(
             await late.locator('.tp-overdue-label').textContent(),
             language === 'ru' ? 'Просрочено' : 'Overdue',
@@ -2322,16 +2440,17 @@ const theme = require('./browser-theme.cjs');
           assert.equal(await page.locator('.tp-manual').getAttribute('lang'), language);
           assert.match(
             await page.locator('.tp-manual').textContent(),
-            language === 'ru' ? /Сфера → проект → задача/ : /Area → project → task/,
+            language === 'ru' ? /Сфера → цель → задача/ : /Area → goal → task/,
           );
         }
       },
     );
     await check(
-      'rounded progress balances the chart panels and type/priority markers fit every surface',
+      'straight progress bars balance the chart panels and type/priority markers fit every surface',
       async () => {
         await setViewport({ width: 1440, height: 1050 });
         await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
         const layout = await page.locator('.tp-dashboard').evaluate((n) => {
           const overview = n.querySelector('.tp-stats-overview').getBoundingClientRect();
           const workflow = n.querySelector('.tp-workflow-panel').getBoundingClientRect(),
@@ -2348,7 +2467,7 @@ const theme = require('./browser-theme.cjs');
         assert.ok(layout.gap >= 16 && layout.gap <= 20);
         assert.ok(layout.workflowGap >= 16 && layout.workflowGap <= 20);
         assert.equal(layout.height, '6px');
-        assert.equal(layout.radius, '999px');
+        assert.equal(layout.radius, '0px');
         await page.evaluate(() => {
           const repo = window.tp.plugin.repo;
           window.tp.markerSnapshot = repo.snapshot.bind(repo);
@@ -2394,11 +2513,12 @@ const theme = require('./browser-theme.cjs');
               for (const tab of ['today', 'calendar', 'kanban']) {
                 await page.locator('[data-tab=' + tab + ']').click();
                 const headings = await page
-                  .locator('.tp-task-heading:has(.tp-kind-badge)')
+                  .locator(':is(.tp-task-heading, .tp-calendar-card-rail):has(> .tp-kind-badge)')
                   .evaluateAll((nodes) =>
                     nodes.map((n) => {
                       const kind = n.querySelector('.tp-kind-badge'),
                         priority = n.querySelector('.tp-priority');
+                      const rail = n.classList.contains('tp-calendar-card-rail');
                       const title = n.firstElementChild.getBoundingClientRect(),
                         k = kind.getBoundingClientRect(),
                         p = priority.getBoundingClientRect(),
@@ -2407,9 +2527,15 @@ const theme = require('./browser-theme.cjs');
                         label: kind.getAttribute('aria-label'),
                         priority: priority.textContent,
                         kind: kind.dataset.kind,
-                        overlap: title.right > k.left + 1 || k.right > p.left + 1,
-                        fits: p.right <= h.right + 1,
-                        offset: Math.abs(k.top - title.top),
+                        overlap:
+                          (k.top < title.bottom - 1 && title.right > k.left + 1) ||
+                          (p.top < k.bottom - 1 && k.right > p.left + 1),
+                        fits: k.right <= h.right + 1 && p.right <= h.right + 1,
+                        aligned: rail
+                          ? k.top >= title.bottom &&
+                            p.top >= k.bottom &&
+                            Math.abs(k.left + k.width / 2 - title.left - title.width / 2) < 1
+                          : k.top >= title.bottom - 1 || Math.abs(k.top - title.top) <= 3,
                         width: k.width,
                       };
                     }),
@@ -2422,7 +2548,7 @@ const theme = require('./browser-theme.cjs');
                       n.priority === '!' &&
                       !n.overlap &&
                       n.fits &&
-                      n.offset <= 3 &&
+                      n.aligned &&
                       n.width >= 14,
                   ),
                   JSON.stringify({ width, tab, headings }),
@@ -2470,9 +2596,9 @@ const theme = require('./browser-theme.cjs');
             recurrence: '',
             minutes: 20,
           });
+          Object.assign(window.tp.view, { area: '', project: '', query: '' });
           window.tp.view.rebuild();
         });
-        await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
         const color = (selector, property) =>
           page
             .locator(selector)
@@ -2512,7 +2638,7 @@ const theme = require('./browser-theme.cjs');
               await page.locator('[data-tab=calendar]').click();
               assert.equal(await color('.tp-header .mod-cta', 'backgroundColor'), accent);
               assert.equal(await color('.tp-header .mod-cta', 'color'), foreground);
-              assert.equal(await color('.tp-quick-add', 'backgroundColor'), 'rgba(0, 0, 0, 0)');
+              assert.equal(await color('.tp-quick-add', 'backgroundColor'), accent);
               const dayColors = await page.evaluate(() => {
                 const probe = document.createElement('span');
                 probe.style.backgroundColor =
@@ -2534,11 +2660,7 @@ const theme = require('./browser-theme.cjs');
               );
               assert.equal(
                 await color('.tp-nav-button[aria-current=true]', 'borderInlineStartColor'),
-                accent,
-              );
-              assert.equal(
-                await color('.tp-nav-button[aria-current=true] .tp-nav-icon', 'color'),
-                accent,
+                await color('.tp-nav-button[aria-current=true] .tp-nav-icon svg', 'color'),
               );
               assert.equal(await color('.tp-kind-badge[data-kind=status]', 'color'), accent);
               const inactive = await page
@@ -2573,10 +2695,15 @@ const theme = require('./browser-theme.cjs');
               await page.keyboard.press('Escape');
               await page.locator('.tp-filters input[type=search]').fill('');
               await page.locator('[data-tab=statistics]').click();
-              assert.equal(await color('.tp-time-chart path.tp-chart-time', 'stroke'), accent);
+              await page.locator('[data-stats-mode=business]').click();
               assert.equal(
-                await color('.tp-periods [aria-pressed=true]', 'borderBottomColor'),
-                accent,
+                await color('.tp-time-chart path.tp-chart-time', 'stroke'),
+                await color('.tp-stat-mode-icon', 'color'),
+              );
+              assert.ok(
+                (await color('.tp-periods [aria-pressed=true]', 'boxShadow')).includes(
+                  await color('.tp-stat-mode-icon', 'color'),
+                ),
               );
             }
           }
@@ -2605,6 +2732,9 @@ const theme = require('./browser-theme.cjs');
             await page.locator('.tp-activity-chart .tp-day-tick').count(),
             days === 90 ? 14 : days === 365 ? 12 : days === 30 ? 31 : 7,
           );
+          const daily = page.locator('.tp-activity .tp-activity-details');
+          if (!(await daily.evaluate((n) => n.open))) await daily.locator('summary').click();
+          await daily.locator('tbody tr').first().waitFor();
           assert.equal(
             await page.locator('.tp-activity-details tbody tr').count(),
             days === 90 ? 92 : days === 365 ? 365 : days === 30 ? 31 : 7,
@@ -2647,12 +2777,13 @@ const theme = require('./browser-theme.cjs');
     await check(
       'expense form records one paid note; reopening removes it from financial totals and preserves price',
       async () => {
-        await page.locator('[data-tab=subscriptions]').click();
+        await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+        await page.evaluate(() => (window.tp.plugin.settings.expenseCurrency = 'EUR'));
         await page.locator('.tp-filters input[type=search]').fill('QA Expense');
         await page.getByRole('button', { name: 'Добавить расход', exact: true }).click();
         await page.locator('.tp-modal input[type=text]').first().fill('QA Expense');
         await page.getByLabel('Сумма', { exact: true }).fill('42.75');
-        await page.getByLabel('Валюта · ISO-код', { exact: true }).fill('EUR');
+        assert.equal(await page.locator('[data-field=expenseCurrency]').inputValue(), 'EUR');
         assert.equal(
           await page.locator('.tp-modal').locator('select[aria-label="Статус"]').inputValue(),
           'done',
@@ -2668,19 +2799,20 @@ const theme = require('./browser-theme.cjs');
           1,
         );
         await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
         await page.locator('[data-stats-mode=finance]').click();
         assert.ok((await page.locator('.tp-finance-metrics').textContent()).includes('42,75 EUR'));
         assert.equal(
           await page.locator('.tp-finance-chart .tp-chart-point:not([data-value="0"])').count(),
           1,
         );
-        assert.equal(await page.locator('.tp-expense-history').count(), 0);
-        await page.locator('[data-finance-ledger]').click();
+        assert.equal(await page.locator('.tp-expense-history').count(), 1);
         await page
           .locator('.tp-expense-history')
           .getByRole('button', { name: 'Отменить оплату', exact: true })
           .click();
         await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
         await page.locator('[data-stats-mode=finance]').click();
         await page.waitForFunction(() =>
           [...document.querySelectorAll('.tp-finance-chart .tp-chart-point')].every(
@@ -2701,12 +2833,13 @@ const theme = require('./browser-theme.cjs');
     await check(
       'subscription charges retain history after cancellation and finance fits mobile',
       async () => {
-        await page.locator('[data-tab=subscriptions]').click();
+        await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+        await page.evaluate(() => (window.tp.plugin.settings.expenseCurrency = 'USD'));
         await page.locator('.tp-filters input[type=search]').fill('QA Ledger');
         await page.getByRole('button', { name: 'Добавить подписку', exact: true }).click();
         await page.locator('.tp-modal input[type=text]').first().fill('QA Ledger');
         await page.locator('.tp-modal [data-field=amount]').fill('9');
-        await page.getByLabel('Валюта · ISO-код', { exact: true }).fill('USD');
+        assert.equal(await page.locator('[data-field=expenseCurrency]').inputValue(), 'USD');
         await page.locator('.tp-modal .tp-date').fill('2026-10-02');
         await page.locator('.tp-modal button[type=submit]').click();
         await page.waitForFunction(() => !document.querySelector('.tp-modal'));
@@ -2717,12 +2850,16 @@ const theme = require('./browser-theme.cjs');
         await page.locator('[data-expense-mode=payments]').click();
         assert.ok((await page.locator('.tp-expense-history').textContent()).includes('9,00 USD'));
         await page.locator('[data-tab=statistics]').click();
+        await page.locator('[data-stats-mode=business]').click();
         await page.locator('[data-stats-mode=finance]').click();
         assert.ok((await page.locator('.tp-finance-metrics').textContent()).includes('9,00 USD'));
         for (const width of [1200, 600, 320]) {
           await setViewport({ width, height: 900 });
           await page.locator('[data-period="365"]').click();
           assert.equal(await page.locator('.tp-finance-chart .tp-day-tick').count(), 12);
+          const daily = page.locator('.tp-finance-daily');
+          if (!(await daily.evaluate((n) => n.open))) await daily.locator('summary').click();
+          await daily.locator('.tp-finance-daily-list > div').first().waitFor();
           assert.equal(await page.locator('.tp-finance-daily-list > div').count(), 365);
           assert.ok(
             await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
@@ -2735,8 +2872,7 @@ const theme = require('./browser-theme.cjs');
           );
         }
         await capture('finance-mobile.png');
-        assert.equal(await page.locator('.tp-expense-history').count(), 0);
-        await page.locator('[data-finance-ledger]').click();
+        assert.equal(await page.locator('.tp-expense-history').count(), 1);
         await page
           .locator('.tp-expense-history')
           .getByRole('button', { name: 'Отменить оплату', exact: true })
@@ -2805,7 +2941,7 @@ const theme = require('./browser-theme.cjs');
       await page.locator('.tp-filters input[type=search]').fill('');
     });
     await check(
-      'calendar recurring toggle filters cards in every mode and preserves data and load',
+      'calendar recurring toggle filters cards in every mode and preserves note data',
       async () => {
         await page.evaluate(async () => {
           for (const [title, recurrence, status] of [
@@ -2832,14 +2968,13 @@ const theme = require('./browser-theme.cjs');
         await page.locator('[data-tab=calendar]').click();
         await page.locator('.tp-filters input[type=search]').fill('QA Repeat filter');
         await page.locator('[data-calendar-view=day]').click();
-        const load = await page.locator('.tp-workload-panel').textContent();
         const toggle = page.locator('[data-calendar-hide-recurring]');
         assert.ok(await toggle.isVisible());
         await toggle.focus();
         await page.keyboard.press('Space');
         assert.equal(await toggle.isChecked(), false);
         assert.ok(await toggle.evaluate((n) => n === document.activeElement));
-        assert.equal(await page.locator('.tp-workload-panel').textContent(), load);
+        assert.equal(await page.locator('.tp-workload-panel').count(), 0);
         for (const mode of ['day', 'week', 'month']) {
           await page.locator(`[data-calendar-view=${mode}]`).click();
           assert.equal(
@@ -2977,6 +3112,7 @@ const theme = require('./browser-theme.cjs');
       });
       await page.locator('.tp-filters input[type=search]').fill('QA Late September');
       await page.locator('[data-tab=statistics]').click();
+      await page.locator('[data-stats-mode=business]').click();
       await page.locator('[data-stats-mode=business]').click();
       await page.locator('[data-period="30"]').click();
       assert.equal(
@@ -3210,14 +3346,7 @@ const theme = require('./browser-theme.cjs');
         await page.locator('[data-calendar-view=day]').click();
         assert.equal(await page.locator('.tp-day').count(), 1);
         assert.equal(await page.locator('.tp-day-load').count(), 0);
-        assert.equal(
-          await page.locator('.tp-workload-panel').getAttribute('data-planned-minutes'),
-          '31',
-        );
-        assert.match(
-          await page.locator('.tp-workload-panel').textContent(),
-          /Доступно на день: 8 ч/,
-        );
+        assert.equal(await page.locator('.tp-workload-panel').count(), 0);
         const agenda = await page.locator('.tp-calendar-day-view').boundingBox();
         assert.ok(agenda.width <= 881);
         const card = await page.locator('.tp-task').boundingBox();
@@ -3252,10 +3381,7 @@ const theme = require('./browser-theme.cjs');
           ),
           ['2026-10-06', '2026-10-07'],
         );
-        assert.equal(
-          await page.locator('.tp-workload-panel').getAttribute('data-planned-minutes'),
-          '40',
-        );
+        assert.equal(await page.locator('.tp-workload-panel').count(), 0);
         for (const width of [600, 320]) {
           await setViewport({ width, height: 900 });
           assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -3269,87 +3395,23 @@ const theme = require('./browser-theme.cjs');
         await page.locator('[data-calendar-view=month]').click();
       },
     );
-    await check(
-      'budgets report project and department limits without currency conversion or duplicate paid records',
-      async () => {
-        await page.evaluate(async () => {
-          const a = await window.tp.plugin.service.createNote('area', 'QA Budget Department', {
-            monthlyBudget: 1000,
-            budgetCurrency: 'USD',
-          });
-          const p = await window.tp.plugin.service.createNote('project', 'QA Budget Project', {
-            area: a.path,
-            monthlyBudget: 100,
-            budgetCurrency: 'USD',
-          });
-          window.tp.budgetProject = p.path;
-          await window.tp.plugin.service.createTask({
-            title: 'QA Budget Paid',
-            scheduled: '2026-10-02',
-            due: '',
-            project: p.path,
-            kind: 'payment',
-            amount: 30,
-            currency: 'USD',
-            status: 'done',
-            recurrence: '',
-            minutes: 0,
-            priority: 'normal',
-          });
-          await window.tp.plugin.service.createTask({
-            title: 'QA Budget Future',
-            scheduled: '2026-10-10',
-            due: '',
-            project: p.path,
-            kind: 'payment',
-            amount: 50,
-            currency: 'USD',
-            status: 'todo',
-            recurrence: '',
-            minutes: 0,
-            priority: 'normal',
-          });
-        });
-        await page.locator('.tp-filters input[type=search]').fill('QA Budget');
-        await page.locator('[data-tab=statistics]').click();
-        await page.locator('[data-stats-mode=finance]').click();
-        await page.locator('[data-period="30"]').click();
-        assert.equal(await page.locator('.tp-budget-card').count(), 2);
-        const path = await page.evaluate(() => window.tp.budgetProject);
-        assert.match(
-          await page.locator(`.tp-budget-card[data-path="${path}"]`).textContent(),
-          /70,00 USD/,
-        );
-        assert.match(
-          await page.locator(`.tp-budget-card[data-path="${path}"]`).textContent(),
-          /20,00 USD/,
-        );
-        await page.locator('[data-budget-configure]').selectOption('project:' + path);
-        await page.locator('[data-field=monthlyBudget]').fill('200');
-        await page.locator('.tp-modal form').evaluate((f) => f.requestSubmit());
-        await page.waitForFunction(
-          (path) =>
-            window.tp.plugin.repo.snapshot().projects.find((p) => p.path === path)
-              ?.monthlyBudget === 200,
-          path,
-        );
-        for (const width of [1440, 390, 320]) {
-          await setViewport({ width, height: 900 });
-          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-        }
-        await setViewport({ width: 1440, height: 1000 });
-        await page.locator('.tp-filters input[type=search]').fill('');
-      },
-    );
+    await check('finances integrate the ledger and remove legacy budget controls', async () => {
+      await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+      assert.equal(await page.locator('[data-tab=subscriptions]').count(), 0);
+      assert.equal(await page.locator('.tp-budget-panel,[data-budget-configure]').count(), 0);
+      assert.equal(await page.locator('.tp-finance,.tp-expenses-workspace').count(), 2);
+      assert.equal(await page.locator('.tp-periods').count(), 1);
+    });
     await check(
       'capture options reduce idle controls and retain edited values in both languages',
       async () => {
-        await page.locator('[data-tab=today]').click();
         for (const language of ['ru', 'en']) {
           await page.evaluate((language) => {
             window.tp.plugin.settings.language = language;
             window.tp.view.rebuild();
           }, language);
+          await page.locator('[data-tab=inbox]').click();
+          await page.locator('[data-tab=today]').click();
           const toggle = page.locator('[data-quick-options]');
           const options = page.locator('.tp-quick-options');
           assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
@@ -3402,6 +3464,16 @@ const theme = require('./browser-theme.cjs');
     await check(
       'calendar retains its frame and typography with compact metadata and disclosure actions',
       async () => {
+        await page.evaluate(() => {
+          const view = window.tp.view;
+          view.query = '';
+          view.area = '';
+          view.project = '';
+          view.calendarFocus = '2026-10-02';
+          view.month = '2026-10-01';
+          view.calendarDetailed = false;
+          view.rebuild();
+        });
         await setViewport({ width: 1440, height: 1000 });
         await page.locator('[data-tab=calendar]').click();
         await page.locator('[data-calendar-view=month]').click();
@@ -3409,14 +3481,22 @@ const theme = require('./browser-theme.cjs');
         assert.equal(await frame.locator('.tp-calendar-toolbar').count(), 1);
         assert.equal(await frame.locator('.tp-calendar-grid').count(), 1);
         assert.equal(await frame.evaluate((n) => getComputedStyle(n).borderRadius), '0px');
-        const card = page.locator('.tp-day .tp-task:has(.tp-task-meta .tp-project-label)').first();
+        const selectedPath = await page.locator('.tp-day .tp-task').evaluateAll((rows) => {
+          const snapshot = window.tp.plugin.repo.snapshot();
+          const projects = new Set(snapshot.projects.map((project) => project.path));
+          const paths = new Set(
+            snapshot.tasks.filter((task) => projects.has(task.project)).map((task) => task.path),
+          );
+          return rows.find((row) => paths.has(row.dataset.path))?.dataset.path;
+        });
+        const card = page.locator(`.tp-day .tp-task[data-path="${selectedPath}"]`).first();
         assert.ok(
           await card.evaluate((n) => {
-            const context = n.querySelector('.tp-task-meta').getBoundingClientRect();
+            const context = n.querySelector('.tp-task-meta');
             const title = n.querySelector('.tp-task-heading').getBoundingClientRect();
             const style = getComputedStyle(n);
             return (
-              context.height === 0 &&
+              context === null &&
               title.height > 0 &&
               n.querySelector('.tp-card-menu') &&
               !n.querySelector('.tp-card-menu').open &&
@@ -3426,12 +3506,12 @@ const theme = require('./browser-theme.cjs');
         );
         assert.equal(await card.locator('.tp-task-meta').isVisible(), false);
         await card.locator('.tp-card-menu-toggle').click();
-        assert.equal(await card.locator('.tp-task-meta').isVisible(), true);
+        assert.equal(await card.locator('.tp-task-meta .tp-project-label').isVisible(), true);
         await card.locator('.tp-card-menu-toggle').press('Escape');
         const font = await page
           .locator('.tp-shell')
           .evaluate((n) => getComputedStyle(n).fontFamily);
-        assert.ok(font.includes('monospace'));
+        assert.ok(font.includes('system-ui'));
         assert.equal(
           await card.locator('.tp-task-title').evaluate((n) => getComputedStyle(n).fontFamily),
           font,
@@ -3443,7 +3523,9 @@ const theme = require('./browser-theme.cjs');
         }
         await setViewport({ width: 1440, height: 1000 });
         for (const tab of ['today', 'kanban', 'statistics', 'subscriptions', 'manualTab']) {
-          await page.locator('[data-tab=' + tab + ']').click();
+          if (tab === 'subscriptions')
+            await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+          else await page.locator('[data-tab=' + tab + ']').click();
           assert.equal(
             await page.locator('.tp-header h1').evaluate((n) => getComputedStyle(n).fontFamily),
             font,
@@ -3463,7 +3545,7 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await check(
-      'menu collapse is keyboard accessible, preserves drafts and expands space at every width',
+      'menu collapse is keyboard accessible, preserves the active input and expands space at every width',
       async () => {
         const settings = await page.evaluate(() => JSON.stringify(window.tp.plugin.settings));
         try {
@@ -3478,7 +3560,7 @@ const theme = require('./browser-theme.cjs');
             }, language);
             await page.locator('[data-tab=today]').click();
             const title = page.locator('.tp-quick > input[type=text]');
-            await title.fill('Sidebar draft');
+            await title.fill('Sidebar quick entry');
             for (const width of [1440, 750, 390, 320]) {
               await setViewport({ width, height: 1000 });
               const toggle = page.locator('[data-menu-toggle]');
@@ -3498,7 +3580,7 @@ const theme = require('./browser-theme.cjs');
               assert.equal(await toggle.locator('xpath=ancestor::aside').count(), 0);
               assert.equal(await toggle.locator('xpath=ancestor::header').count(), 1);
               assert.equal(await page.locator('.tp-sidebar').isVisible(), false);
-              assert.equal(await title.inputValue(), 'Sidebar draft');
+              assert.equal(await title.inputValue(), 'Sidebar quick entry');
               const contentAfter = await page.locator('.tp-content').boundingBox();
               const buttonAfter = await toggle.boundingBox();
               assert.equal(buttonBefore.width, buttonAfter.width);
@@ -3558,6 +3640,13 @@ const theme = require('./browser-theme.cjs');
             }))
               style.setProperty(key, value);
           });
+          await page.waitForFunction(
+            () =>
+              getComputedStyle(document.querySelector('.tp-header .mod-cta')).backgroundColor ===
+              'rgb(86, 159, 137)',
+          );
+          const menu = page.locator('.tp-card-menu').first();
+          if (!(await menu.evaluate((n) => n.open))) await menu.locator('summary').click();
           const colors = await page.locator('.tp-host').evaluate((n) => {
             const rgb = (value) => {
               const canvas = document.createElement('canvas');
@@ -3605,6 +3694,16 @@ const theme = require('./browser-theme.cjs');
     await check(
       'description document icon has no text/button and the task title opens its form',
       async () => {
+        await page.evaluate(() => {
+          const view = window.tp.view;
+          view.query = '';
+          view.area = '';
+          view.project = '';
+          view.calendarFocus = '2026-10-02';
+          view.month = '2026-10-01';
+          view.calendarDetailed = false;
+          view.rebuild();
+        });
         await setViewport({ width: 1200, height: 900 });
         await page.locator('[data-tab=calendar]').click();
         await page.evaluate(async () => {
@@ -3654,13 +3753,19 @@ const theme = require('./browser-theme.cjs');
               await window.tp.plugin.repo.load();
             });
           }
-          assert.equal(await marker.locator('xpath=..').getAttribute('class'), 'tp-task-heading');
+          assert.equal(
+            await marker.locator('xpath=..').getAttribute('class'),
+            'tp-calendar-card-rail',
+          );
+          const menu = reviewed.locator('.tp-card-menu');
+          if ((await menu.count()) && !(await menu.evaluate((n) => n.open)))
+            await menu.locator('summary').click();
           assert.equal(
             await reviewed.locator('.tp-planned-minutes').textContent(),
             language === 'ru' ? 'Оценка: 3 ч' : 'Estimate: 3 h',
           );
-          assert.equal(await reviewed.locator('.tp-task-heading .tp-kind-badge').count(), 1);
-          assert.equal(await reviewed.locator('.tp-task-heading .tp-priority').count(), 1);
+          assert.equal(await reviewed.locator('.tp-calendar-card-rail .tp-kind-badge').count(), 1);
+          assert.equal(await reviewed.locator('.tp-calendar-card-rail .tp-priority').count(), 1);
           assert.ok(!(await reviewed.textContent()).includes('План, мин'));
           assert.equal(await marker.textContent(), '');
           assert.equal(
@@ -3694,6 +3799,16 @@ const theme = require('./browser-theme.cjs');
     await check(
       'line statistics share one time axis per chart and aligned totals at every pane width',
       async () => {
+        await page.evaluate(() => {
+          const view = window.tp.view;
+          view.query = '';
+          view.area = '';
+          view.project = '';
+          view.calendarFocus = '2026-10-02';
+          view.month = '2026-10-01';
+          view.calendarDetailed = false;
+          view.rebuild();
+        });
         await page.locator('[data-tab=statistics]').click();
         await page.locator('[data-stats-mode=business]').click();
         for (const language of ['ru', 'en']) {
@@ -3749,12 +3864,23 @@ const theme = require('./browser-theme.cjs');
           () =>
             new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
         );
-        await page.locator('.tp-activity-chart .tp-chart-point').first().focus();
+        const first = page.locator('.tp-activity-chart .tp-chart-point').first();
+        await first.focus();
         assert.ok(
           await page
             .locator('.tp-activity-chart .tp-chart-point')
             .first()
             .evaluate((n) => n === document.activeElement && !!n.getAttribute('aria-label')),
+        );
+        await page.keyboard.press('ArrowRight');
+        const next = page.locator('.tp-activity-chart .tp-chart-point[tabindex="0"]');
+        assert.notEqual(
+          await next.getAttribute('data-date'),
+          await first.getAttribute('data-date'),
+        );
+        assert.equal(
+          await page.locator('.tp-activity-chart + .tp-chart-readout').textContent(),
+          await next.getAttribute('aria-label'),
         );
         await page.evaluate(() => {
           window.tp.plugin.settings.language = 'ru';
@@ -3790,6 +3916,7 @@ const theme = require('./browser-theme.cjs');
         });
         try {
           await page.locator('[data-tab=statistics]').click();
+          await page.locator('[data-stats-mode=business]').click();
           await page.locator('.tp-filters input[type=search]').fill('Finance quality');
           const ranges = {
             7: ['2026-09-28', '2026-10-04'],
@@ -3807,6 +3934,9 @@ const theme = require('./browser-theme.cjs');
               await setViewport({ width, height: 900 });
               for (const period of [7, 30, 90, 365]) {
                 await page.locator(`[data-period="${period}"]`).click();
+                const daily = page.locator('.tp-finance-daily');
+                if (!(await daily.evaluate((n) => n.open))) await daily.locator('summary').click();
+                await daily.locator('.tp-finance-daily-list > div').first().waitFor();
                 for (const [currency, expected] of [
                   ['USD', 20.05],
                   ['EUR', 14.5],
@@ -3816,10 +3946,13 @@ const theme = require('./browser-theme.cjs');
                   const lane = page.locator(`.tp-finance-currency[data-currency="${currency}"]`);
                   assert.equal(await page.locator('.tp-finance-chart').count(), 4);
                   assert.ok(
-                    await lane.evaluate(
-                      (n) =>
-                        Math.abs(n.querySelector('svg').viewBox.baseVal.width - n.clientWidth) <= 1,
-                    ),
+                    await lane.evaluate((n) => {
+                      const chart = n.querySelector('svg');
+                      return (
+                        chart.closest('.tp-fit-chart').hidden ||
+                        Math.abs(chart.viewBox.baseVal.width - chart.clientWidth) <= 1
+                      );
+                    }),
                     'Each chart must be measured in its final grid column',
                   );
 
@@ -3861,7 +3994,8 @@ const theme = require('./browser-theme.cjs');
                   assert.ok(
                     Math.abs(points.reduce((sum, n) => sum + n.value, 0) - expected) < 1e-6,
                   );
-                  assert.ok(points.every((n) => n.label.includes(currency) && n.tabindex === '0'));
+                  assert.ok(points.every((n) => n.label.includes(currency)));
+                  assert.equal(points.filter((n) => n.tabindex === '0').length, 1);
                   if (expected > 0) assert.equal(Math.min(...points.map((n) => n.cy)), 20);
                   assert.ok(
                     await lane
@@ -3889,7 +4023,6 @@ const theme = require('./browser-theme.cjs');
                     await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
                   );
                 }
-                await page.locator('.tp-finance-daily summary').click();
                 assert.ok(
                   await page
                     .locator('.tp-finance-daily-list > div')
@@ -3912,7 +4045,6 @@ const theme = require('./browser-theme.cjs');
               ),
             );
             await page.locator('[data-stats-mode=finance]').click();
-            await page.locator('[data-finance-ledger]').click();
             assert.equal(
               await page.locator('[data-expense-mode=payments]').getAttribute('aria-pressed'),
               'true',
@@ -3938,10 +4070,9 @@ const theme = require('./browser-theme.cjs');
             await page.keyboard.press('Enter');
             assert.equal(await page.locator('.tp-expense-history').count(), 0);
             assert.equal(await page.locator('.tp-finance-plan').count(), 0);
-            assert.equal(await page.locator('.tp-periods').count(), 0);
+            assert.equal(await page.locator('.tp-periods').count(), 1);
             assert.equal(await page.locator('.tp-subscription-summary').count(), 1);
             await page.locator('[data-expense-mode=payments]').click();
-            await page.locator('[data-expenses-analytics]').click();
             assert.equal(
               await page.locator('[data-period="365"]').getAttribute('aria-pressed'),
               'true',
@@ -3998,7 +4129,9 @@ const theme = require('./browser-theme.cjs');
           for (const width of [1440, 390]) {
             await setViewport({ width, height: 1000 });
             for (const tab of ['today', 'calendar', 'kanban']) {
-              await page.locator(`[data-tab=${tab}]`).click();
+              if (tab === 'subscriptions')
+                await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+              else await page.locator(`[data-tab=${tab}]`).click();
               if (tab === 'calendar') {
                 await page.locator('[data-calendar-view=day]').click();
                 for (const theme of ['theme-dark', 'theme-light']) {
@@ -4045,6 +4178,9 @@ const theme = require('./browser-theme.cjs');
                   '.tp-task[data-path="Compared-review.md"],.tp-board-card[data-path="Compared-review.md"]',
                 )
                 .first();
+              const disclosure = card.locator('.tp-card-menu');
+              if ((await disclosure.count()) && !(await disclosure.evaluate((n) => n.open)))
+                await disclosure.locator('summary').click();
               assert.equal(
                 await card.locator('.tp-planned-minutes').textContent(),
                 language === 'ru' ? 'План: 3 ч' : 'Plan: 3 h',
@@ -4128,7 +4264,9 @@ const theme = require('./browser-theme.cjs');
                   'statistics',
                   'manualTab',
                 ]) {
-                  await page.locator(`[data-tab="${tab}"]`).click();
+                  if (tab === 'subscriptions')
+                    await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+                  else await page.locator(`[data-tab="${tab}"]`).click();
                   if (tab === 'manualTab') {
                     assert.equal(await page.locator('.tp-header-date').count(), 0);
                     continue;
@@ -4172,10 +4310,8 @@ const theme = require('./browser-theme.cjs');
                       '01.01.2026 — 31.12.2026',
                     );
                     assert.equal(
-                      await page
-                        .locator('.tp-expense-ledger .tp-dated-heading .tp-period-range')
-                        .count(),
-                      2,
+                      await page.locator('.tp-expense-ledger .tp-period-range').count(),
+                      0,
                     );
                   }
                   if (tab === 'kanban') {
@@ -4450,7 +4586,7 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await check(
-      'weekly deadline lanes align through expansions, reuse rows and expose highlights, load, date jump and drag preview',
+      'weekly deadline lanes align through expansions, reuse rows and expose highlights, date jump and drag preview',
       async () => {
         await setViewport({ width: 1440, height: 1000 });
         await page.evaluate(async () => {
@@ -4532,12 +4668,7 @@ const theme = require('./browser-theme.cjs');
         assert.equal(await page.locator(`[data-path="${paths.A}"].tp-linked`).count(), 5);
         await page.locator('[data-calendar-jump]').focus();
         assert.equal(await page.locator('.tp-linked').count(), 0);
-        assert.equal(
-          await page
-            .locator('[data-day="2026-10-05"] .tp-day-meter')
-            .getAttribute('aria-valuetext'),
-          '2 ч / 8 ч',
-        );
+        assert.equal(await page.locator('.tp-day-meter').count(), 0);
         assert.equal(
           await page
             .locator(`[data-day="2026-10-09"] [data-path="${paths.A}"] .tp-task-title`)
@@ -4626,7 +4757,7 @@ const theme = require('./browser-theme.cjs');
         });
         const before = await page.evaluate(() => JSON.stringify(window.tp.plugin.repo.snapshot()));
         assert.equal(await page.locator('.tp-calendar-display-panel').isVisible(), false);
-        assert.equal(await page.locator('.tp-calendar-controls button:visible').count(), 4);
+        assert.equal(await page.locator('.tp-calendar-controls button:visible').count(), 5);
         assert.equal(await page.locator('[data-calendar-hide-done]').isVisible(), false);
         await page.locator('[data-calendar-display]').focus();
         await page.keyboard.press('Enter');
@@ -4663,7 +4794,7 @@ const theme = require('./browser-theme.cjs');
           for (const width of [1440, 390, 320]) {
             await setViewport({ width, height: 1000 });
             const card = page.locator('[data-day="2026-10-02"] .tp-task');
-            for (const mode of ['day', 'week', 'month']) {
+            for (const mode of ['day', 'week', 'two-weeks', 'month']) {
               await page.locator(`[data-calendar-view=${mode}]`).click();
               for (const detailed of [true, false]) {
                 await page.locator('[data-calendar-details]').setChecked(detailed);
@@ -4842,7 +4973,9 @@ const theme = require('./browser-theme.cjs');
             'statistics',
             'subscriptions',
           ]) {
-            await page.locator(`[data-tab=${tab}]`).click();
+            if (tab === 'subscriptions')
+              await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+            else await page.locator(`[data-tab=${tab}]`).click();
             const text = await page.locator('.tp-main').textContent();
             assert.ok(text.includes('Scope QA Alpha'), `${tab} must contain selected work`);
             assert.ok(!text.includes('Scope QA Beta'), `${tab} must exclude other projects`);
@@ -4983,7 +5116,7 @@ const theme = require('./browser-theme.cjs');
       },
     );
     await check(
-      'calendar visual rhythm keeps markers beside titles and exposes stable hover and tap load details',
+      'calendar visual rhythm stacks icons under checkboxes without capacity controls',
       async () => {
         const paths = await page.evaluate(async () => {
           const { plugin, view } = window.tp;
@@ -4998,6 +5131,10 @@ const theme = require('./browser-theme.cjs');
             kind: 'meeting',
             priority: 'high',
             description: 'A description',
+            checklist: [
+              { id: 'prepare', title: 'Prepare', done: true },
+              { id: 'review', title: 'Review', done: false },
+            ],
             plannedMinutes: 120,
             minutes: 0,
             recurrence: '',
@@ -5029,6 +5166,7 @@ const theme = require('./browser-theme.cjs');
           view.query = 'Rhythm QA';
           view.area = '';
           view.project = '';
+          view.calendarDisplayOpen = true;
           view.rebuild();
           return {
             marked: plugin.repo.snapshot().tasks.find((t) => t.title.startsWith('Rhythm QA marked'))
@@ -5067,14 +5205,42 @@ const theme = require('./browser-theme.cjs');
                     [...n.querySelectorAll('span')].every((b) => {
                       const marker = b.getBoundingClientRect();
                       return (
-                        marker.left >= title.right - 1 &&
+                        marker.left >= heading.left - 1 &&
                         marker.right <= heading.right + 1 &&
-                        Math.abs(marker.top - title.top) <= 3
+                        (marker.top >= title.bottom - 1 ||
+                          (marker.left >= title.right - 1 && Math.abs(marker.top - title.top) <= 3))
                       );
                     })
                   );
                 }),
-                'Markers must share the first title line without overlapping it',
+                'Markers fit beside or under the title without overlap',
+              );
+              const heading = card.locator('.tp-task-heading');
+              assert.equal(
+                await heading
+                  .locator(':scope > .tp-task-progress > .tp-checklist-progress')
+                  .getAttribute('aria-valuemax'),
+                '2',
+              );
+              assert.equal(await card.locator('.tp-calendar-card-rail > [role=img]').count(), 4);
+              assert.ok(
+                await card.evaluate((node) => {
+                  const [check, ...icons] = [
+                    ...node.querySelector('.tp-calendar-card-rail').children,
+                  ].map((child) => child.getBoundingClientRect());
+                  const counter = node
+                    .querySelector('.tp-checklist-progress')
+                    .getBoundingClientRect();
+                  const heading = node.querySelector('.tp-task-heading').getBoundingClientRect();
+                  return (
+                    icons.every(
+                      (icon, i) =>
+                        icon.top >= (i ? icons[i - 1] : check).bottom &&
+                        Math.abs(icon.left + icon.width / 2 - check.left - check.width / 2) < 1,
+                    ) && Math.abs(counter.right - heading.right) < 1
+                  );
+                }),
+                'Icons stack under the checkbox and the checklist count is aligned separately at the end',
               );
               const alignment = await card.evaluate((n) => {
                 const title = n.querySelector('.tp-task-title').getBoundingClientRect();
@@ -5106,7 +5272,10 @@ const theme = require('./browser-theme.cjs');
                 await today.locator('.tp-day-number').getAttribute('aria-current'),
                 'date',
               );
-              assert.equal(await today.evaluate((n) => getComputedStyle(n).borderTopWidth), '2px');
+              assert.match(
+                await today.evaluate((n) => getComputedStyle(n).boxShadow),
+                /2px .*inset/,
+              );
               assert.ok(
                 await today
                   .locator('.tp-day-number')
@@ -5129,61 +5298,20 @@ const theme = require('./browser-theme.cjs');
                     getComputedStyle(n.querySelector('.tp-continuation-title')).lineHeight,
                   );
                   return (
-                    marker.left >= title.right - 1 &&
-                    marker.top >= title.top - 1 &&
-                    marker.bottom <= title.top + lineHeight + 2
+                    marker.top >= title.bottom - 1 ||
+                    (marker.left >= title.right - 1 &&
+                      marker.top >= title.top - 1 &&
+                      marker.bottom <= title.top + lineHeight + 2)
                   );
                 }),
-                'Continuation markers share the first title line without adding a footer',
+                'Continuation markers fit beside or under the title',
               );
               await continuation.hover();
               assert.equal(
                 await continuation.evaluate((n) => getComputedStyle(n).backgroundColor),
                 'rgba(0, 0, 0, 0)',
               );
-              const toggle = today.locator('.tp-day-duration');
-              const popup = page.locator('#' + (await toggle.getAttribute('aria-controls')));
-              await toggle.scrollIntoViewIfNeeded();
-              await page.evaluate(
-                () =>
-                  new Promise((resolve) =>
-                    requestAnimationFrame(() => requestAnimationFrame(resolve)),
-                  ),
-              );
-              await page.mouse.move(0, 0);
-              assert.equal(await popup.isVisible(), false);
-              await toggle.hover();
-              await popup.waitFor({ state: 'visible' });
-              assert.equal(await toggle.textContent(), '2 ч');
-              assert.ok((await popup.textContent()).includes('Доступно на день: 8 ч'));
-              assert.ok((await popup.textContent()).includes('Без оценки: 1'));
-              const frame = await page.locator('.tp-calendar-grid').boundingBox();
-              const box = await popup.boundingBox();
-              assert.ok(
-                box.x >= 0 &&
-                  box.x + box.width <= width + 1 &&
-                  box.y >= 0 &&
-                  box.y + box.height <= 1001,
-              );
-              await toggle.click();
-              await page.mouse.move(0, 0);
-              assert.equal(await popup.isVisible(), true, 'Click pins the hovered details');
-              await page.keyboard.press('Escape');
-              await popup.waitFor({ state: 'hidden' });
-              assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-              const after = await page.locator('.tp-calendar-grid').boundingBox();
-              assert.equal(after.width, frame.width);
-              assert.equal(after.height, frame.height);
-              await toggle.focus();
-              await page.keyboard.press('Enter');
-              await popup.waitFor({ state: 'visible' });
-              await page.locator('.tp-host').evaluate((n) => n.dispatchEvent(new Event('scroll')));
-              await popup.waitFor({ state: 'hidden' });
-              await toggle.focus();
-              await page.keyboard.press('Enter');
-              await popup.waitFor({ state: 'visible' });
-              await page.locator('.tp-calendar-caption').click();
-              await popup.waitFor({ state: 'hidden' });
+              assert.equal(await page.locator('.tp-day-duration,.tp-day-load-bar').count(), 0);
               assert.ok(
                 await page.locator('.tp-host').evaluate((n) => n.scrollWidth <= n.clientWidth + 1),
               );

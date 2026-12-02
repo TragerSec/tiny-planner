@@ -8,7 +8,6 @@ export interface Expense {
   date: string;
   amount: number | null;
   currency: string;
-  paid: boolean;
   item?: Occurrence;
 }
 export const expenseValue = (item: Occurrence): { amount: number | null; currency: string } => {
@@ -29,7 +28,6 @@ export function actualExpenses(tasks: readonly Task[]): Expense[] {
           date: r.paidOn,
           amount: r.amount,
           currency: r.currency,
-          paid: true,
         });
     } else if (task.kind === 'payment') {
       if (task.recurrence) {
@@ -49,7 +47,6 @@ export function actualExpenses(tasks: readonly Task[]): Expense[] {
             key,
             date: dateKey(r.resolvedOn) || dateKey(r.resolvedAt),
             ...expenseValue(item),
-            paid: true,
             item,
           });
         }
@@ -68,7 +65,6 @@ export function actualExpenses(tasks: readonly Task[]): Expense[] {
           key: '',
           date: task.resolvedOn,
           ...expenseValue(item),
-          paid: true,
           item,
         });
       }
@@ -93,7 +89,6 @@ export function plannedExpenses(tasks: readonly Task[], from: string, to: string
           date,
           amount: task.amount,
           currency: task.currency,
-          paid: false,
         });
     } else if (task.kind === 'payment') {
       for (const item of expand(task, from, to))
@@ -103,7 +98,6 @@ export function plannedExpenses(tasks: readonly Task[], from: string, to: string
             key: item.key,
             date: item.date,
             ...expenseValue(item),
-            paid: false,
             item,
           });
     }
@@ -129,24 +123,19 @@ export function expenseTotals(entries: readonly Expense[]): Map<string, number> 
 }
 export function financialAnalytics(tasks: readonly Task[], today: string, days: PeriodDays) {
   const { from, to } = calendarPeriod(today, days);
-  const all = actualExpenses(tasks),
-    actual = all.filter((e) => e.date >= from && e.date <= to);
+  const actual = actualExpenses(tasks).filter((e) => e.date >= from && e.date <= to);
   const planned = plannedExpenses(tasks, from, to);
-  const missing = all.filter((e) => !e.date || e.amount === null);
   const entriesByDay = new Map<string, Expense[]>();
   for (const entry of actual) {
     const entries = entriesByDay.get(entry.date) || [];
     entries.push(entry);
     entriesByDay.set(entry.date, entries);
   }
-  const currencies = [...new Set([...actual, ...planned].map((e) => e.currency))].sort();
   return {
     from,
     to,
     actual,
     planned,
-    missing,
-    currencies,
     actualTotals: expenseTotals(actual),
     plannedTotals: expenseTotals(planned),
     activity: periodDates(today, days).map((date) => {

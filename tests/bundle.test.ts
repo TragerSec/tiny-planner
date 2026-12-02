@@ -28,6 +28,7 @@ test('shipped bundle opens Statistics without networking and preserves workspace
         },
         window: dom.window,
         document: dom.window.document,
+        activeDocument: dom.window.document,
         console,
         setTimeout,
         clearTimeout,
@@ -45,9 +46,10 @@ test('shipped bundle opens Statistics without networking and preserves workspace
     await plugin.open();
     const view = app.workspace.leaves[0].view;
     view.contentEl.querySelector('[data-tab=statistics]').click();
-    assert.equal(view.contentEl.querySelector('[data-metric=tasks] strong').textContent, '0');
+    assert.equal(view.contentEl.querySelector('.tp-total-done dd').textContent, '0');
     const note = await plugin.service.createTask({
       title: 'Bundle smoke',
+      status: 'done',
       project: '',
       scheduled: '',
       due: '',
@@ -56,7 +58,7 @@ test('shipped bundle opens Statistics without networking and preserves workspace
       minutes: 5,
       priority: 'normal',
     });
-    assert.equal(view.contentEl.querySelector('[data-metric=tasks] strong').textContent, '1');
+    assert.equal(view.contentEl.querySelector('.tp-total-done dd').textContent, '1');
     assert.equal(note.extension, 'md');
     assert.ok(imports.length > 0);
     assert.ok(imports.every((id) => id === 'obsidian'));

@@ -1,3 +1,4 @@
+import { Status, taskStatusForDate } from '../core/model';
 import { setIcon } from 'obsidian';
 import { words } from './i18n';
 
@@ -19,8 +20,6 @@ export function enhanceSelect(native: HTMLSelectElement): void {
   const win = native.ownerDocument.defaultView;
   if (!parent || !win) return;
   native.dataset.tpSelection = 'true';
-  const doc = native.ownerDocument;
-  const w = words(parent.closest<HTMLElement>('[lang]')?.lang === 'en' ? 'en' : 'ru');
   const wrapper = parent.createDiv({ cls: 'tp-select-control' });
   parent.insertBefore(wrapper, native);
   wrapper.append(native);
@@ -35,6 +34,57 @@ export function enhanceSelect(native: HTMLSelectElement): void {
   const arrow = trigger.createSpan({ cls: 'tp-select-arrow' });
   arrow.setAttribute('aria-hidden', 'true');
   setIcon(arrow, 'chevron-down');
+  const label = () =>
+    native.getAttribute('aria-label') ||
+    native.closest('label')?.querySelector('span')?.textContent ||
+    native.closest('.setting-item')?.querySelector('.setting-item-name')?.textContent ||
+    '';
+  let menu: ReturnType<typeof createMenu> | undefined;
+  const sync = () => {
+    const value = native.selectedOptions[0]?.text || '';
+    const name = label();
+    if (text.textContent !== value) text.textContent = value;
+    trigger.disabled = native.disabled;
+    if (name) trigger.setAttribute('aria-label', `${name}: ${value}`);
+    else trigger.removeAttribute('aria-label');
+    trigger.title = native.title || value;
+    menu?.sync();
+  };
+  const open = (key = '') => {
+    if (native.disabled || !native.isConnected) return;
+    (menu ??= createMenu(native, wrapper, trigger, win, label, sync)).open(key);
+  };
+  trigger.addEventListener('click', () =>
+    trigger.getAttribute('aria-expanded') === 'true' ? menu?.close(true) : open(),
+  );
+  trigger.addEventListener('keydown', (event) => {
+    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      open(event.key);
+    }
+  });
+  native.addEventListener('change', sync);
+  synchronizers.set(native, sync);
+  native.addEventListener('focus', () => trigger.focus({ preventScroll: true }));
+  new win.MutationObserver(sync).observe(native, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['disabled', 'hidden', 'label', 'selected', 'aria-label', 'title', 'value'],
+  });
+  sync();
+}
+
+function createMenu(
+  native: HTMLSelectElement,
+  wrapper: HTMLElement,
+  trigger: HTMLButtonElement,
+  win: NonNullable<Document['defaultView']>,
+  label: () => string,
+  syncTrigger: () => void,
+) {
+  const doc = native.ownerDocument;
+  const w = words(wrapper.closest<HTMLElement>('[lang]')?.lang === 'en' ? 'en' : 'ru');
   const panel = wrapper.createDiv({ cls: 'tp-select-panel' });
   panel.hidden = true;
   panel.setAttribute('popover', 'manual');
@@ -69,11 +119,6 @@ export function enhanceSelect(native: HTMLSelectElement): void {
   const preferredPageSize = native.closest('.tp-picker-popup') ? 5 : 8;
   let pageSize = preferredPageSize;
   let sized: ResizeObserver | undefined;
-  const label = () =>
-    native.getAttribute('aria-label') ||
-    native.closest('label')?.querySelector('span')?.textContent ||
-    native.closest('.setting-item')?.querySelector('.setting-item-name')?.textContent ||
-    '';
   const close = (focus = false) => {
     if (panel.hidePopover) {
       try {
@@ -131,8 +176,8 @@ export function enhanceSelect(native: HTMLSelectElement): void {
     if (option.disabled || native.disabled) return;
     const changed = native.value !== option.value;
     native.value = option.value;
-    sync();
     close(true);
+    syncTrigger();
     if (changed) native.dispatchEvent(new win.Event('change', { bubbles: true }));
   };
   const draw = () => {
@@ -180,19 +225,14 @@ export function enhanceSelect(native: HTMLSelectElement): void {
   };
   const sync = () => {
     matchQuery = undefined;
-    text.textContent = native.selectedOptions[0]?.text || '';
-    trigger.disabled = native.disabled;
-    if (native.disabled && !panel.hidden) close();
-    const name = label();
-    if (name) {
-      trigger.setAttribute('aria-label', `${name}: ${text.textContent}`);
-      list.setAttribute('aria-label', name);
-    } else trigger.removeAttribute('aria-label');
-    trigger.title = native.title || text.textContent || '';
-    if (!panel.hidden) render();
+    if (panel.hidden) return;
+    if (native.disabled) close();
+    else {
+      list.setAttribute('aria-label', label());
+      render();
+    }
   };
-  const open = () => {
-    if (native.disabled || !native.isConnected) return;
+  const open = (key: string) => {
     openMenus.get(doc)?.();
     openMenus.set(doc, dismiss);
     search.value = '';
@@ -209,7 +249,12 @@ export function enhanceSelect(native: HTMLSelectElement): void {
     panel.showPopover?.();
     trigger.setAttribute('aria-expanded', 'true');
     search.setAttribute('aria-expanded', 'true');
-    render();
+    list.setAttribute('aria-label', label());
+    draw();
+    if (key === 'Home') active = 0;
+    else if (key === 'End') active = Math.max(0, matches.length - 1);
+    if (key === 'Home' || key === 'End') draw();
+    place();
     controller = new win.AbortController();
     win.addEventListener('resize', resize, { signal: controller.signal });
     win.visualViewport?.addEventListener('resize', resize, { signal: controller.signal });
@@ -231,21 +276,10 @@ export function enhanceSelect(native: HTMLSelectElement): void {
       if (!native.isConnected) close();
     });
     detached.observe(doc.body, { childList: true, subtree: true });
-    (search.hidden ? list : search).focus({ preventScroll: true });
+    (key || search.hidden ? list : search).focus({ preventScroll: true });
   };
   panel.addEventListener('toggle', (event) => {
     if (event.newState === 'closed' && !panel.hidden) close();
-  });
-  trigger.addEventListener('click', () => (panel.hidden ? open() : close(true)));
-  trigger.addEventListener('keydown', (event) => {
-    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-      event.preventDefault();
-      open();
-      if (event.key === 'Home') active = 0;
-      if (event.key === 'End') active = Math.max(0, matches.length - 1);
-      render();
-      list.focus({ preventScroll: true });
-    }
   });
   panel.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
@@ -297,14 +331,13 @@ export function enhanceSelect(native: HTMLSelectElement): void {
     active = Math.min(matches.length - 1, (Math.floor(active / pageSize) + 1) * pageSize);
     render();
   });
-  native.addEventListener('change', sync);
-  synchronizers.set(native, sync);
-  native.addEventListener('focus', () => trigger.focus({ preventScroll: true }));
-  new win.MutationObserver(sync).observe(native, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['disabled', 'hidden', 'label', 'selected', 'aria-label', 'title', 'value'],
-  });
-  sync();
+  return { open, close, sync };
+}
+
+export function syncDatedStatus(select: HTMLSelectElement, dated: boolean): void {
+  for (const option of select.options) {
+    const status = option.value as Status;
+    option.disabled = taskStatusForDate(status, dated) !== status;
+  }
+  setSelectValue(select, taskStatusForDate(select.value as Status, dated));
 }

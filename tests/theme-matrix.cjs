@@ -194,7 +194,7 @@ button:focus-visible { box-shadow:0 0 0 3px var(--background-modifier-border); }
             );
           }
           await page.screenshot({ path: path.join(output, label + '-today.png') });
-          await page.locator('.tp-quick input[type=text]').first().fill('Unsaved draft');
+          await page.locator('.tp-quick input[type=text]').first().fill('Quick entry');
           await page.locator('[data-menu-toggle]').focus();
           await page.keyboard.press('Enter');
           assert.ok(
@@ -214,7 +214,7 @@ button:focus-visible { box-shadow:0 0 0 3px var(--background-modifier-border); }
           await page.keyboard.press('Enter');
           assert.equal(
             await page.locator('.tp-quick input[type=text]').first().inputValue(),
-            'Unsaved draft',
+            'Quick entry',
           );
           await page.locator('.tp-quick input[type=text]').first().fill('');
           for (const tab of [
@@ -228,7 +228,9 @@ button:focus-visible { box-shadow:0 0 0 3px var(--background-modifier-border); }
             'statistics',
             'manualTab',
           ]) {
-            await page.locator(`[data-tab=${tab}]`).click();
+            if (tab === 'subscriptions')
+              await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+            else await page.locator(`[data-tab=${tab}]`).click();
             if (tab === 'calendar')
               for (const view of ['day', 'week', 'month']) {
                 await page.locator(`[data-calendar-view=${view}]`).click();

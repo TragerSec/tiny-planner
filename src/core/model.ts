@@ -1,7 +1,15 @@
 export const STATUSES = ['backlog', 'todo', 'in-progress', 'done', 'failed'] as const;
 export type Status = (typeof STATUSES)[number];
+export function defaultTaskStatus(scheduled: string): Status {
+  return scheduled.trim() ? 'todo' : 'backlog';
+}
 export function isActive(status: Status): boolean {
   return status !== 'done' && status !== 'failed';
+}
+export function taskStatusForDate(status: Status, dated: boolean): Status {
+  if (!isActive(status)) return status;
+  if (!dated) return 'backlog';
+  return status === 'backlog' ? 'todo' : status;
 }
 export type Kind = 'task' | 'meeting' | 'contact' | 'payment' | 'status' | 'subscription';
 export type FM = Record<string, unknown>;
@@ -21,14 +29,24 @@ export interface Resolution {
   resolvedAt?: string;
   resolvedOn?: string;
 }
+export interface ChecklistStep {
+  id: string;
+  title: string;
+  done: boolean;
+}
 export interface Task {
   path: string;
   title: string;
   description: string;
   result?: string;
+  checklist?: ChecklistStep[];
+  checklistProgress?: Record<string, string[]>;
+  blockers?: ChecklistStep[];
+  blockerProgress?: Record<string, string[]>;
   status: Status;
   kind: Kind;
   project: string;
+  expenseArea?: string;
   scheduled: string;
   scheduledTime?: string;
   workDates?: string[];
@@ -50,18 +68,15 @@ export interface Task {
   payment?: { amount: number | null; currency: string };
   charges?: Record<string, Charge>;
 }
-export interface BudgetScope {
-  monthlyBudget?: number | null;
-  budgetCurrency?: string;
-}
-export interface Project extends BudgetScope {
+export interface Project {
   path: string;
   title: string;
   area: string;
   status: Status;
   due: string;
+  result?: string;
 }
-export interface Area extends BudgetScope {
+export interface Area {
   path: string;
   title: string;
 }
@@ -74,6 +89,20 @@ export interface Occurrence {
   minutes: number;
   recurring: boolean;
   calendarRole?: 'work' | 'deadline';
+}
+export type ChecklistKind = 'checklist' | 'blockers';
+export function occurrenceChecklist(
+  task: Task,
+  recurring: boolean,
+  key: string,
+  kind: ChecklistKind = 'checklist',
+): ChecklistStep[] {
+  const steps = task[kind] ?? [];
+  if (!recurring) return steps;
+  const checked = new Set(
+    (kind === 'blockers' ? task.blockerProgress : task.checklistProgress)?.[key],
+  );
+  return steps.map((step) => ({ ...step, done: checked.has(step.id) }));
 }
 export interface Snapshot {
   tasks: Task[];

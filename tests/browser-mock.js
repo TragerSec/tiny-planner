@@ -85,8 +85,13 @@ class Vault extends Events {
     this.emit('modify', f);
   }
 }
+window.activeDocument = document;
 class Component {
+  register() {}
   registerEvent() {}
+  registerDomEvent(target, type, handler) {
+    target.addEventListener(type, handler);
+  }
   registerInterval(id) {
     (this.intervals ??= []).push(id);
   }
@@ -162,9 +167,17 @@ class PluginSettingTab {
   update() {
     this.containerEl.replaceChildren();
     for (const definition of this.getSettingDefinitions()) {
-      const setting = new Setting(this.containerEl).setName(definition.name);
-      if (definition.desc) setting.setDesc(definition.desc);
-      definition.render?.(setting);
+      const group = document.createElement('section');
+      group.className = definition.cls || '';
+      this.containerEl.append(group);
+      const heading = document.createElement('h3');
+      heading.textContent = definition.heading;
+      group.append(heading);
+      for (const item of definition.items || []) {
+        const setting = new Setting(group).setName(item.name);
+        if (item.desc) setting.setDesc(item.desc);
+        item.render?.(setting);
+      }
     }
   }
 }
@@ -265,10 +278,17 @@ const iconPaths = {
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
 
   check: '<path d="m5 12 4 4L19 6"/>',
+  'circle-check': '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+  'bar-chart-3': '<path d="M3 3v18h18M8 16v-3m5 3V8m5 8V5"/>',
+  wallet:
+    '<path d="M20 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M4 8h16v8h-6a4 4 0 0 1 0-8M15 12h.01"/>',
+
   circle: '<circle cx="12" cy="12" r="8"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   x: '<path d="m6 6 12 12M18 6 6 18"/>',
   'circle-x': '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>',
   'trash-2': '<path d="M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6M14 10v6"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 11h18"/>',
   'calendar-days':
     '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 11h18M7 15h2m3 0h2m3 0h2"/>',
   'file-text': '<path d="M14 2H5v20h14V7ZM14 2v6h5M8 12h8M8 16h6"/>',
@@ -318,6 +338,7 @@ const mock = {
   PluginSettingTab,
   Setting,
   setIcon,
+  setTooltip: (node, label) => node.setAttribute('data-mock-tooltip', label),
   Notice: class {
     constructor(s) {
       notices.push(s);

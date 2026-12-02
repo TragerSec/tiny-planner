@@ -1,84 +1,103 @@
-import { ItemView, Notice, WorkspaceLeaf, setIcon } from 'obsidian';
-import { Occurrence, Project, Task, Status, STATUSES, isActive } from '../core/model';
+import { ItemView, Notice, WorkspaceLeaf, setIcon, setTooltip } from 'obsidian';
 import {
-  addDays,
-  day,
-  formatDate,
-  parseDate,
-  DateFormat,
-  shiftMonth,
-  calendarPeriod,
-  utc,
-} from '../core/dates';
-import { isOverdue, sortItems, taskItem, todayItems } from '../core/selectors';
+  Occurrence,
+  Project,
+  Task,
+  Status,
+  STATUSES,
+  isActive,
+  taskStatusForDate,
+  occurrenceChecklist,
+} from '../core/model';
+import { addDays, dateKey, day, formatDate, shiftMonth, calendarPeriod, utc } from '../core/dates';
+import { inProgressFirst, isOverdue, sortItems, taskItem, todayItems } from '../core/selectors';
 import {
   calendarItems,
   calendarContinuations,
   calendarDays,
   calendarLanes,
   CalendarView,
-  dayLoad,
-  dayLoads,
-  workDays,
 } from '../core/calendar';
-import { budgetReport } from '../core/budgets';
-import { boardItems, boardWindow, BoardScope } from '../core/board';
-import { monthlyCosts, paymentOn, nextPaymentDate } from '../core/subscriptions';
-import { Expense, actualExpenses, expenseValue, financialAnalytics } from '../core/expenses';
-import { financeDashboard, expenseHistory, FinanceState, money } from './finance';
+import { boardItems } from '../core/board';
+import { monthlyCosts, nextPaymentDate } from '../core/subscriptions';
+import {
+  Expense,
+  actualExpenses,
+  expenseValue,
+  expenseTotals,
+  financialAnalytics,
+  plannedExpenses,
+} from '../core/expenses';
+import { financeDashboard, FinanceState, money } from './finance';
 import { recurrenceEnd } from '../core/recurrence';
-import { analytics, isSeries, loggedMinutes } from '../core/analytics';
+import { analytics, loggedMinutes } from '../core/analytics';
 import { manual } from './manual';
 import { setSelectValue } from './selection';
 import { dashboard, DashboardState, periodHeading } from './dashboard';
 import {
   button,
   stabilizeButton,
+  populateOnOpen,
   el,
-  datedHeading,
   iconButton,
   input,
   select,
-  dateInput,
-  readDate,
-  timeInput,
-  readTime,
+  segmentedProgress,
 } from './dom';
 import { words, Words, messageText } from './i18n';
+import { shortcutKey } from './shortcuts';
 import {
   DeleteModal,
   DeleteEntityModal,
   EntityModal,
-  ImportModal,
   MoveModal,
   TaskModal,
   SubscriptionModal,
+  PaymentModal,
   ChargeModal,
   CalendarJumpModal,
+  ChecklistProgressModal,
+  InboxBatchModal,
+  WeeklyReviewModal,
 } from './modals';
 import { plannerState, PlannerState, PlannerTab } from './state';
 import type TinyPlanner from '../main';
 import type { Snapshot } from '../core/model';
 export const VIEW_TYPE = 'tiny-planner-view';
 type Tab = PlannerTab;
+const CALENDAR_DAY_BATCH_SIZE = 40;
+const calendarRank = (status: Status): number =>
+  status === 'done' ? 0 : status === 'failed' ? 1 : 2;
 interface Drag {
   item: Occurrence;
   source: HTMLElement;
 }
+const statusIcons: Record<Status, string> = {
+  backlog: 'inbox',
+  todo: 'circle',
+  'in-progress': 'circle-play',
+  done: 'circle-check',
+  failed: 'circle-x',
+};
 export class PlannerView extends ItemView {
   private static nextLabelId = 0;
   private readonly navLabelId = `tp-navigation-${PlannerView.nextLabelId++}`;
   private tab: Tab = 'today';
-  private boardScope: BoardScope = 'week';
+  private selectingInbox = false;
+  private readonly inboxSelection = new Set<string>();
+  private todayMode: 'list' | 'board' = 'list';
+  private overdueOpen = false;
   private expenseMode: 'payments' | 'subscriptions' = 'payments';
   private subscriptionScope = 'active';
   private hideCalendarDone = false;
   private hideCalendarFailed = false;
   private hideCalendarRecurring = false;
+  private showCalendarPayments = false;
   private sidebarCollapsed = false;
   private filtersExpanded = false;
   private statsMode: 'business' | 'finance' = 'business';
-  private financeState: FinanceState = { days: 30, currency: 'USD', limit: 40 };
+  private financeState: FinanceState = { days: 30, limit: 40 };
+  private paymentArchiveOpen = false;
   private query = '';
   private searchSnapshot?: Snapshot;
   private readonly searchText = new Map<string, string>();
@@ -97,49 +116,61 @@ export class PlannerView extends ItemView {
   private undoButton!: HTMLButtonElement;
   private projectFilter!: HTMLSelectElement;
   private areaFilter!: HTMLSelectElement;
-  private quickProject!: HTMLSelectElement;
-  private quickStatus!: HTMLSelectElement;
   private unsubscribe?: () => void;
   private limits = new Map<string, number>();
+  private readonly closedAreas = new Set<string>();
   private projectOpen = new Map<string, boolean>();
-  private dashboardState: DashboardState = { days: 30, page: 0, details: false };
+  private dashboardState: DashboardState = { days: 30, chart: 'tasks', details: false };
   private drag?: Drag;
   private monthTimer?: number;
   private dragPreview?: HTMLElement;
   private opened = false;
   private resizeObserver?: ResizeObserver;
-  private dayLoadSequence = 0;
-  private dayLoadDismiss?: () => void;
-  private readonly closeDayLoad = (): void => {
-    this.dayLoadDismiss?.();
-  };
-  private readonly dayLoadKeydown = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape') this.closeDayLoad();
+  private cardDetails = new WeakMap<HTMLDetailsElement, () => void>();
+  private readonly taskTargets = new WeakMap<HTMLElement, Occurrence>();
+  private readonly handleTaskShortcut = (event: KeyboardEvent): void => {
+    const bindings = this.plugin.settings.taskShortcuts;
+    if (!bindings || event.defaultPrevented) return;
+    const key = shortcutKey(event);
+    if (!key || (key !== bindings.edit && key !== bindings.complete && key !== bindings.schedule))
+      return;
+    const target = event.target as HTMLElement | null;
+    const row = target?.closest<HTMLElement>('.tp-task, .tp-board-card');
+    const item = row && this.taskTargets.get(row);
+    if (!item) return;
+    if (key === bindings.edit) new TaskModal(this.plugin, item).open();
+    else {
+      if (item.recurring && !item.key) return;
+      if (key === bindings.complete) {
+        if (!isActive(item.status)) return;
+        this.perform(() => this.plugin.service.status(item, 'done'));
+      } else new MoveModal(this.plugin, item, this.tab === 'inbox').open();
+    }
+    event.preventDefault();
+    event.stopPropagation();
   };
   private readonly dismissCardMenus = (event: Event): void => {
-    const load = (event.target as HTMLElement | null)?.closest?.('.tp-day-load');
-    if (!load || !this.contentEl.contains(load)) this.closeDayLoad();
-    if (this.calendarDetailed) return;
+    for (const menu of this.contentEl.querySelectorAll<HTMLDetailsElement>(
+      '.tp-inbox-menu[open], .tp-subscription-menu[open]',
+    ))
+      if (!menu.contains(event.target as Node | null)) menu.open = false;
     for (const menu of this.contentEl.querySelectorAll<HTMLDetailsElement>('.tp-card-menu[open]'))
       if (!menu.contains(event.target as Node | null)) this.setCardMenu(menu, false);
   };
   private setCardMenu(menu: HTMLDetailsElement, open: boolean): void {
-    if (open && !this.calendarDetailed)
+    if (open)
       for (const other of this.main.querySelectorAll<HTMLDetailsElement>('.tp-card-menu[open]'))
         if (other !== menu) {
           other.open = false;
           other.closest('.tp-task-compact')?.classList.remove('tp-card-expanded');
         }
+    if (open) {
+      this.cardDetails.get(menu)?.();
+      this.cardDetails.delete(menu);
+    }
     if (menu.open !== open) menu.open = open;
     menu.closest('.tp-task-compact')?.classList.toggle('tp-card-expanded', open);
   }
-  private quickDraft?: {
-    title: string;
-    project: string;
-    date: string;
-    scheduledTime: string;
-    status: Status;
-  };
   constructor(
     leaf: WorkspaceLeaf,
     readonly plugin: TinyPlanner,
@@ -157,11 +188,12 @@ export class PlannerView extends ItemView {
       hideCalendarDone: this.hideCalendarDone,
       hideCalendarFailed: this.hideCalendarFailed,
       hideCalendarRecurring: this.hideCalendarRecurring,
+      showCalendarPayments: this.showCalendarPayments,
       sidebarCollapsed: this.sidebarCollapsed,
       query: this.query,
       area: this.area,
       project: this.project,
-      boardScope: this.boardScope,
+      todayMode: this.todayMode,
       expenseMode: this.expenseMode,
       statsMode: this.statsMode,
     });
@@ -176,8 +208,25 @@ export class PlannerView extends ItemView {
     );
     if (this.opened) this.build();
   }
-  navigate(tab: PlannerTab): void {
-    this.tab = tab;
+  navigate(tab: PlannerTab | 'subscriptions' | 'kanban' | 'upcoming'): void {
+    const next =
+      tab === 'subscriptions'
+        ? 'payments'
+        : tab === 'kanban'
+          ? 'today'
+          : tab === 'upcoming'
+            ? 'calendar'
+            : tab;
+    if (this.tab !== next) {
+      this.query = this.area = this.project = '';
+      this.filtersExpanded = false;
+      this.selectingInbox = false;
+      this.inboxSelection.clear();
+    }
+    this.tab = next;
+    if (tab === 'subscriptions') this.expenseMode = 'subscriptions';
+    if (tab === 'kanban') this.todayMode = 'board';
+    if (tab === 'upcoming') this.calendarView = 'agenda';
     this.limits.clear();
     if (this.opened) this.build();
   }
@@ -200,11 +249,9 @@ export class PlannerView extends ItemView {
   }
   async onOpen(): Promise<void> {
     this.opened = true;
+    this.contentEl.addEventListener('keydown', this.handleTaskShortcut);
     this.contentEl.ownerDocument.addEventListener('pointerdown', this.dismissCardMenus);
     this.contentEl.ownerDocument.addEventListener('focusin', this.dismissCardMenus);
-    this.contentEl.ownerDocument.addEventListener('scroll', this.closeDayLoad, true);
-    this.contentEl.ownerDocument.addEventListener('keydown', this.dayLoadKeydown);
-    this.contentEl.ownerDocument.defaultView?.addEventListener('resize', this.closeDayLoad);
     const Observer = this.contentEl.ownerDocument.defaultView?.ResizeObserver;
     if (Observer) {
       let previousWidth = 0;
@@ -224,22 +271,25 @@ export class PlannerView extends ItemView {
       this.resizeObserver.observe(this.contentEl);
     }
     this.build();
+    let snapshot = this.plugin.repo.snapshot();
     this.unsubscribe = this.plugin.repo.subscribe(() => {
-      if (this.opened) {
-        this.updateOptions();
-        this.render();
+      if (!this.opened) return;
+      const next = this.plugin.repo.snapshot();
+      if (snapshot === next) {
+        this.undoButton.disabled = !this.plugin.service.canUndo;
+        return;
       }
+      snapshot = next;
+      this.updateOptions();
+      this.render();
     });
   }
   async onClose(): Promise<void> {
     this.rememberState();
     this.opened = false;
+    this.contentEl.removeEventListener('keydown', this.handleTaskShortcut);
     this.contentEl.ownerDocument.removeEventListener('pointerdown', this.dismissCardMenus);
     this.contentEl.ownerDocument.removeEventListener('focusin', this.dismissCardMenus);
-    this.contentEl.ownerDocument.removeEventListener('scroll', this.closeDayLoad, true);
-    this.contentEl.ownerDocument.removeEventListener('keydown', this.dayLoadKeydown);
-    this.contentEl.ownerDocument.defaultView?.removeEventListener('resize', this.closeDayLoad);
-    this.closeDayLoad();
     this.unsubscribe?.();
     this.resizeObserver?.disconnect();
     this.cancelMonth();
@@ -262,21 +312,14 @@ export class PlannerView extends ItemView {
       : `${rest} ${this.w.minuteUnit}`;
   }
   private taskTimes(parent: HTMLElement, item: Occurrence, compact = false): void {
-    const work = item.task.kind !== 'payment' && item.task.kind !== 'subscription';
     const value = (cls: string, label: string, duration: string) => {
       const span = el(parent, 'span', cls);
       span.title = `${label}: ${duration}`;
       el(span, 'span', compact ? 'tp-visually-hidden' : '', `${label}: `);
       el(span, 'span', '', duration);
     };
-    if (work && item.task.plannedMinutes)
-      value(
-        'tp-planned-minutes',
-        item.status === 'done' ? this.w.taskPlan : this.w.estimate,
-        this.duration(item.task.plannedMinutes),
-      );
     if (item.minutes)
-      if (item.status === 'done' && work)
+      if (item.status === 'done')
         value('tp-actual-minutes', this.w.taskSpent, this.duration(item.minutes));
       else el(parent, 'span', 'tp-actual-minutes', `${item.minutes} ${this.w.minuteUnit}`);
   }
@@ -291,24 +334,10 @@ export class PlannerView extends ItemView {
         ),
     );
   }
+  private captureDate(): string {
+    return this.tab === 'calendar' ? this.calendarFocus : this.tab === 'today' ? day() : '';
+  }
   private build(): void {
-    const oldTitle = this.contentEl.querySelector<HTMLInputElement>('.tp-quick input[type=text]');
-    if (oldTitle)
-      this.quickDraft = oldTitle.value
-        ? {
-            title: oldTitle.value,
-            scheduledTime:
-              this.contentEl.querySelector<HTMLInputElement>('.tp-quick .tp-time')?.value || '',
-            status: this.quickStatus.value as Status,
-            project: this.quickProject.value,
-            date: (() => {
-              const input = this.contentEl.querySelector<HTMLInputElement>('.tp-quick .tp-date');
-              return input
-                ? parseDate(input.value, input.dataset.dateFormat as DateFormat) || input.value
-                : '';
-            })(),
-          }
-        : undefined;
     this.w = words(this.plugin.settings.language);
     this.contentEl.replaceChildren();
     this.contentEl.classList.add('tp-host');
@@ -326,62 +355,26 @@ export class PlannerView extends ItemView {
     brand.id = this.navLabelId;
     const nav = el(sidebar, 'nav', 'tp-nav');
     nav.setAttribute('aria-labelledby', this.navLabelId);
-    const icons: Record<Tab, string> = {
-      today: 'sun',
-      inbox: 'inbox',
-      upcoming: 'list-todo',
-      calendar: 'calendar-days',
-      projects: 'folders',
-      kanban: 'columns-3',
-      subscriptions: 'credit-card',
-      statistics: 'chart-no-axes-combined',
-      manualTab: 'book-open',
-    };
-    const groups: [string, Tab[]][] = [
-      [this.w.navPlan, ['inbox', 'today', 'upcoming', 'calendar']],
-      [this.w.navOrganize, ['projects', 'kanban']],
-      [this.w.navReview, ['subscriptions', 'statistics']],
-      [this.w.navHelp, ['manualTab']],
-    ];
-    for (const [label, tabs] of groups) {
-      const group = el(nav, 'div', 'tp-nav-group');
-      group.setAttribute('role', 'group');
-      group.setAttribute('aria-label', label);
-      el(group, 'div', 'tp-nav-heading', label);
-      for (const tab of tabs) {
-        const b = button(
-          group,
-          '',
-          () => {
-            this.tab = tab;
-            this.limits.clear();
-            this.build();
-          },
-          'tp-nav-button',
-        );
-        const icon = el(b, 'span', 'tp-nav-icon');
-        icon.setAttribute('aria-hidden', 'true');
-        setIcon(icon, icons[tab]);
-        el(b, 'span', '', this.w[tab]);
-        b.dataset.tab = tab;
-        b.setAttribute('aria-current', String(this.tab === tab));
-      }
+    const buttons = [
+      ['inbox', this.w.inbox, 'inbox'],
+      ['today', this.w.today, 'sun'],
+      ['calendar', this.w.calendar, 'calendar-days'],
+      ['projects', this.w.goalsNav, 'folders'],
+      ['payments', this.w.payments, 'wallet'],
+      ['statistics', this.w.statistics, 'chart-no-axes-combined'],
+    ] as const;
+    for (const [tab, label, glyph] of buttons) {
+      const b = button(nav, '', () => this.navigate(tab), 'tp-nav-button');
+      const icon = el(b, 'span', 'tp-nav-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      setIcon(icon, glyph);
+      el(b, 'span', '', label);
+      b.dataset.tab = tab;
+      b.setAttribute('aria-current', String(this.tab === tab));
     }
-    const bottom = el(sidebar, 'div', 'tp-sidebar-bottom');
-    button(
-      bottom,
-      this.w.addArea,
-      () => new EntityModal(this.plugin, 'area').open(),
-      'tp-text-button',
-    );
-    button(
-      bottom,
-      this.w.addProject,
-      () => new EntityModal(this.plugin, 'project').open(),
-      'tp-text-button',
-    );
-    button(bottom, this.w.import, () => new ImportModal(this.plugin).open(), 'tp-text-button');
     const content = el(this.shell, 'div', 'tp-content');
+    content.dataset.page = this.tab;
+    content.classList.toggle('tp-statistics-page', ['statistics', 'payments'].includes(this.tab));
     const header = el(content, 'header', 'tp-header');
     const menuToggle = iconButton(
       sidebarHead,
@@ -401,12 +394,10 @@ export class PlannerView extends ItemView {
     );
     menuToggle.dataset.menuToggle = 'true';
     nav.id = `${sidebar.id}-navigation`;
-    bottom.id = `${sidebar.id}-actions`;
-    menuToggle.setAttribute('aria-controls', `${nav.id} ${bottom.id}`);
+    menuToggle.setAttribute('aria-controls', nav.id);
     const updateSidebar = () => {
       brand.hidden = this.sidebarCollapsed;
       nav.hidden = this.sidebarCollapsed;
-      bottom.hidden = this.sidebarCollapsed;
       // Keep one toggle, but never reserve a full-height rail for it.
       if (this.sidebarCollapsed) header.prepend(menuToggle);
       else sidebarHead.appendChild(menuToggle);
@@ -423,10 +414,10 @@ export class PlannerView extends ItemView {
     };
     updateMenuToggle();
     const headings = el(header, 'div', 'tp-page-heading');
-    el(headings, 'h1', '', this.w[this.tab]);
+    el(headings, 'h1', '', this.tab === 'projects' ? this.w.goalsNav : this.w[this.tab]);
     const tools = el(header, 'div', 'tp-header-tools');
     tools.hidden = this.tab === 'manualTab';
-    if (this.tab !== 'manualTab') {
+    if (this.tab === 'today') {
       const date = el(tools, 'time', 'tp-header-date', this.pretty(day()));
       date.dateTime = day();
       date.setAttribute('aria-label', `${this.w.today}: ${this.pretty(day())}`);
@@ -436,178 +427,82 @@ export class PlannerView extends ItemView {
       date.prepend(icon);
     }
 
-    this.undoButton = iconButton(tools, 'undo-2', this.w.undo, () =>
+    const utilities = el(tools, 'div', 'tp-header-utilities');
+    this.undoButton = iconButton(utilities, 'undo-2', this.w.undo, () =>
       this.perform(() => this.plugin.service.undo()),
     );
-    iconButton(tools, 'refresh-cw', this.w.refresh, () =>
-      this.perform(() => this.plugin.repo.load()),
-    );
-    if (this.tab === 'subscriptions') {
-      button(tools, this.w.addSubscription, () => {
-        this.expenseMode = 'subscriptions';
-        this.render();
-        new SubscriptionModal(this.plugin).open();
-      });
+    if (this.tab !== 'manualTab')
+      iconButton(
+        utilities,
+        'search',
+        this.w.filters,
+        () => {
+          this.filtersExpanded = !this.filtersExpanded;
+          filterPanel.hidden = !this.filtersExpanded;
+          filterToggle?.setAttribute('aria-expanded', String(this.filtersExpanded));
+          if (this.filtersExpanded) search.focus();
+        },
+        'tp-filters-toggle',
+      );
+    if (this.tab === 'calendar') {
+      iconButton(utilities, 'list-checks', this.w.weekReview, () =>
+        new WeeklyReviewModal(this.plugin, this.filtered()).open(),
+      );
+    }
+    const filterToggle = tools.querySelector<HTMLButtonElement>('.tp-filters-toggle');
+    if (this.tab === 'projects') {
+      button(tools, this.w.addArea, () => new EntityModal(this.plugin, 'area').open());
       button(
         tools,
-        this.w.addPayment,
-        () => {
-          this.expenseMode = 'payments';
-          this.render();
-          new TaskModal(this.plugin, undefined, {
-            kind: 'payment',
-            status: 'done',
-            scheduled: day(),
-            project: this.project,
-          }).open();
-        },
+        this.w.addProject,
+        () => new EntityModal(this.plugin, 'project').open(),
         'mod-cta',
       );
-    } else
-      button(
+    } else if (['today', 'calendar', 'inbox'].includes(this.tab)) {
+      const addTask = button(
         tools,
         this.w.add,
         () =>
           new TaskModal(this.plugin, undefined, {
-            scheduled:
-              this.tab === 'today' ||
-              (this.tab === 'kanban' && !['all', 'undated'].includes(this.boardScope))
-                ? day()
-                : '',
+            scheduled: this.captureDate(),
             project: this.project,
           }).open(),
         'mod-cta',
       );
-    const quick = el(content, 'form', 'tp-quick');
-    quick.hidden = ['statistics', 'subscriptions', 'manualTab'].includes(this.tab);
-    const title = input(quick, 'text', this.quickDraft?.title || '', this.w.quick);
-    title.setAttribute('aria-label', this.w.title);
-    title.maxLength = 1000;
-    title.required = true;
-    const quickOptions = el(quick, 'div', 'tp-quick-options');
-    quickOptions.id = `${this.navLabelId}-quick-options`;
-    quickOptions.hidden = true;
-    this.quickProject = select(quickOptions, [['', this.w.noProject]], this.project);
-    this.quickProject.setAttribute('aria-label', this.w.newTaskProject);
-    this.quickProject.addEventListener('change', () => this.projectTooltip());
-    const date = dateInput(
-      quick,
-      this.quickDraft?.date ??
-        (this.tab === 'today' ||
-        (this.tab === 'kanban' && !['all', 'undated'].includes(this.boardScope))
-          ? day()
-          : ''),
-      this.plugin.settings.dateFormat,
-      this.plugin.settings.language,
-    );
-    date.setAttribute('aria-label', this.w.date);
-    const appointment = timeInput(
-      quickOptions,
-      this.quickDraft?.scheduledTime || '',
-      this.w.appointmentTime,
-      this.plugin.settings.language,
-    );
-    this.quickStatus = select(
-      quickOptions,
-      STATUSES.map((s) => [s, this.w[s]]),
-      this.quickDraft?.status ?? (date.value ? 'todo' : 'backlog'),
-    );
-    this.quickStatus.setAttribute('aria-label', this.w.status);
-    const options = button(
-      quick,
-      this.w.quickOptions,
-      () => {
-        quickOptions.hidden = !quickOptions.hidden;
-        options.setAttribute('aria-expanded', String(!quickOptions.hidden));
-      },
-      'tp-quick-toggle',
-    );
-    options.dataset.quickOptions = 'true';
-    options.setAttribute('aria-expanded', 'false');
-    options.setAttribute('aria-controls', quickOptions.id);
-    const add = el(quick, 'button', 'tp-quick-add mod-cta', '+');
-    add.type = 'submit';
-    add.setAttribute('aria-label', this.w.add);
-    iconButton(quick, 'sliders-horizontal', this.w.details, () =>
-      this.perform(async () => {
-        new TaskModal(this.plugin, undefined, {
-          title: title.value,
-          status: this.quickStatus.value as Status,
-          project: this.quickProject.value,
-          scheduled: readDate(date),
-          scheduledTime: readTime(appointment),
-        }).open();
-      }),
-    );
-    quick.appendChild(quickOptions);
-    if (this.quickDraft) {
-      quickOptions.hidden = false;
-      options.setAttribute('aria-expanded', 'true');
+      const plus = el(addTask, 'span', 'tp-header-add-icon');
+      plus.setAttribute('aria-hidden', 'true');
+      setIcon(plus, 'plus');
+      addTask.prepend(plus);
     }
-    quick.addEventListener('submit', (e) => {
-      e.preventDefault();
-      if (add.disabled) return;
-      add.disabled = true;
-      this.perform(async () => {
-        try {
-          await this.plugin.service.createTask({
-            title: title.value,
-            status: this.quickStatus.value as Status,
-            project: this.quickProject.value,
-            scheduled: readDate(date),
-            scheduledTime: readTime(appointment),
-            due: '',
-            recurrence: '',
-            kind: 'task',
-            minutes: 0,
-            priority: 'normal',
-          });
-          title.value = '';
-          appointment.value = '';
-          new Notice(this.w.taskCreated);
-          this.quickDraft = undefined;
-          title.focus();
-        } finally {
-          add.disabled = false;
-        }
-      });
-    });
-    const filters = el(content, 'div', 'tp-filters');
-    filters.hidden = this.tab === 'manualTab';
-    const searchLabel = this.tab === 'subscriptions' ? this.w.searchSubscriptions : this.w.search;
-    const search = input(filters, 'search', this.query, searchLabel);
+    const searchLabel = ['statistics', 'payments'].includes(this.tab)
+      ? this.w.searchAll
+      : this.w.search;
+    const filterPanel = el(content, 'div', 'tp-filter-panel');
+    filterPanel.id = `${this.navLabelId}-filters`;
+    filterPanel.hidden = this.tab === 'manualTab' || !this.filtersExpanded;
+    const search = input(filterPanel, 'search', this.query, searchLabel);
     search.setAttribute('aria-label', searchLabel);
     search.addEventListener('input', () => {
       this.query = search.value;
       this.limits.clear();
-      this.dashboardState.page = 0;
       this.render();
     });
-    const filterPanel = el(content, 'div', 'tp-filter-panel');
-    filterPanel.id = `${this.navLabelId}-filters`;
-    filterPanel.hidden = this.tab === 'manualTab' || !this.filtersExpanded;
-    const filterToggle = iconButton(
-      filters,
-      'sliders-horizontal',
-      this.w.filters,
-      () => {
-        this.filtersExpanded = !this.filtersExpanded;
-        filterPanel.hidden = !this.filtersExpanded;
-        filterToggle.setAttribute('aria-expanded', String(this.filtersExpanded));
-      },
-      'tp-filters-toggle',
-    );
-    el(filterToggle, 'span', 'tp-filter-caption', this.w.filters);
-    filterToggle.setAttribute('aria-controls', filterPanel.id);
-    filterToggle.setAttribute('aria-pressed', String(Boolean(this.area || this.project)));
-    filterToggle.setAttribute('aria-expanded', String(this.filtersExpanded));
+    filterToggle?.setAttribute('aria-controls', filterPanel.id);
+    filterToggle?.setAttribute('aria-expanded', String(this.filtersExpanded));
+    filterPanel.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      this.filtersExpanded = false;
+      filterPanel.hidden = true;
+      filterToggle?.setAttribute('aria-expanded', 'false');
+      filterToggle?.focus();
+    });
     this.areaFilter = select(filterPanel, [['', this.w.all]], this.area);
     this.areaFilter.setAttribute('aria-label', this.w.area);
     this.areaFilter.addEventListener('change', () => {
       this.area = this.areaFilter.value;
+      if (this.area) this.closedAreas.delete(this.area);
       this.limits.clear();
       this.project = '';
-      this.dashboardState.page = 0;
       this.updateOptions();
       this.render();
     });
@@ -616,14 +511,14 @@ export class PlannerView extends ItemView {
     this.projectFilter.addEventListener('change', () => {
       this.project = this.projectFilter.value;
       if (this.project) {
+        const project = this.plugin.repo.project(this.project);
+        if (project) this.closedAreas.delete(project.area);
         this.projectOpen.set(this.project, true);
         for (const card of this.main.querySelectorAll<HTMLDetailsElement>('.tp-project'))
           if (card.dataset.path === this.project) card.open = true;
       }
       this.limits.clear();
-      this.dashboardState.page = 0;
-      setSelectValue(this.quickProject, this.project);
-      this.projectTooltip();
+      this.updateOptions();
       this.render();
     });
     button(
@@ -633,13 +528,10 @@ export class PlannerView extends ItemView {
         this.area = '';
         this.project = '';
         this.query = '';
-        this.dashboardState.page = 0;
         this.build();
       },
       'tp-text-button tp-filter-clear',
     );
-    content.insertBefore(filterPanel, quick);
-    content.insertBefore(filters, filterPanel);
     const chips = el(content, 'div', 'tp-filter-chips');
     chips.setAttribute('aria-label', this.w.filters);
     chips.hidden = true;
@@ -647,21 +539,26 @@ export class PlannerView extends ItemView {
     this.stash = el(content, 'div', 'tp-drag-stash');
     this.stash.setAttribute('aria-hidden', 'true');
     this.updateOptions();
-    if (
-      this.quickDraft &&
-      [...this.quickProject.options].some((o) => o.value === this.quickDraft!.project)
-    )
-      setSelectValue(this.quickProject, this.quickDraft.project);
-    this.projectTooltip();
     this.render();
   }
   private fill(s: HTMLSelectElement, options: [string, string][], value: string): void {
+    const selected = options.some(([key]) => key === value) ? value : '';
+    if (
+      s.options.length === options.length &&
+      options.every(([key, label], index) => {
+        const option = s.options[index]!;
+        return option.value === key && option.textContent === label;
+      })
+    ) {
+      if (s.value !== selected) setSelectValue(s, selected);
+      return;
+    }
     s.replaceChildren();
     for (const [v, t] of options) {
       const o = el(s, 'option', '', t);
       o.value = v;
     }
-    setSelectValue(s, options.some((o) => o[0] === value) ? value : '');
+    setSelectValue(s, selected);
   }
   private updateOptions(): void {
     const snap = this.plugin.repo.snapshot();
@@ -689,24 +586,6 @@ export class PlannerView extends ItemView {
       ],
       this.project,
     );
-    const value = this.quickProject.value || this.project;
-    this.fill(
-      this.quickProject,
-      [
-        ['', this.w.noProject],
-        ...snap.projects
-          .filter((p) => isActive(p.status) || p.path === value)
-          .sort((a, b) => this.plugin.compareProjects(a, b))
-          .map((p) => [p.path, this.plugin.projectLabel(p)] as [string, string]),
-      ],
-      value,
-    );
-    this.projectTooltip();
-  }
-  private projectTooltip(): void {
-    this.quickProject.title = this.quickProject.value
-      ? this.quickProject.selectedOptions[0]?.textContent || ''
-      : this.w.newTaskProject + ' · ' + this.w.noProject.toLocaleLowerCase();
   }
   private renderFilterChips(): void {
     const chips = this.contentEl.querySelector<HTMLElement>('.tp-filter-chips');
@@ -720,7 +599,6 @@ export class PlannerView extends ItemView {
         () => {
           clear();
           this.limits.clear();
-          this.dashboardState.page = 0;
           this.build();
         },
         'tp-filter-chip',
@@ -747,7 +625,6 @@ export class PlannerView extends ItemView {
     this.query = '';
     this.area = '';
     this.project = '';
-    this.dashboardState.page = 0;
     this.build();
   }
   private filtered(): Task[] {
@@ -762,17 +639,19 @@ export class PlannerView extends ItemView {
     return snap.tasks.filter((task) => {
       const project = projects.get(task.project);
       if (this.project && task.project !== this.project) return false;
-      if (this.area && project?.area !== this.area) return false;
+      const area = project?.area || task.expenseArea;
+      if (this.area && area !== this.area) return false;
       if (!q) return true;
       let text = this.searchText.get(task.path);
       if (text === undefined) {
         text = [
           task.title,
           task.description,
+          ...(task.blockers ?? []).map((blocker) => blocker.title),
           task.result,
           ...Object.values(task.occurrences).map((item) => item.result),
           project?.title,
-          areas.get(project?.area || ''),
+          areas.get(area || ''),
         ]
           .filter(Boolean)
           .join(' ')
@@ -784,7 +663,6 @@ export class PlannerView extends ItemView {
   }
   private render(): void {
     if (!this.main) return;
-    this.closeDayLoad();
     const scrollPositions: { node: HTMLElement; top: number; left: number }[] = [];
     for (let node: HTMLElement | null = this.main; node; node = node.parentElement)
       scrollPositions.push({ node, top: node.scrollTop, left: node.scrollLeft });
@@ -806,25 +684,30 @@ export class PlannerView extends ItemView {
     const focusedRow = focused?.closest<HTMLElement>('.tp-task');
     const focusedLabel = focused?.getAttribute('aria-label');
     const focusedPeriod = this.main.contains(focused) ? focused?.dataset.period : undefined;
-    const focusedPage = this.main.contains(focused) ? focused?.dataset.pageAction : undefined;
     const focusedDetails = focused?.matches('.tp-activity-details > summary');
-    const activityDetails = this.main.querySelector<HTMLDetailsElement>('.tp-activity-details');
+    const activityDetails = this.main.querySelector<HTMLDetailsElement>(
+      '.tp-activity .tp-activity-details',
+    );
     if (activityDetails) this.dashboardState.details = activityDetails.open;
-    const projectDetails = this.main.querySelector<HTMLDetailsElement>('.tp-project-details');
-    if (projectDetails) this.dashboardState.projectDetails = projectDetails.open;
-    const extraDetails = this.main.querySelector<HTMLDetailsElement>('.tp-stats-disclosure');
-    if (extraDetails) this.dashboardState.extraDetails = extraDetails.open;
+    const financeDetails = this.main.querySelector<HTMLDetailsElement>('.tp-finance-daily');
+    if (financeDetails && !financeDetails.closest<HTMLElement>('.tp-finance-activity')?.hidden)
+      this.financeState.details = financeDetails.open;
+    const paymentArchive = this.main.querySelector<HTMLDetailsElement>('.tp-payment-issues');
+    if (paymentArchive) this.paymentArchiveOpen = paymentArchive.open;
     for (const details of this.main.querySelectorAll<HTMLDetailsElement>('.tp-project'))
       this.projectOpen.set(details.dataset.path!, details.open);
     if (!retained) this.main.replaceChildren();
     this.undoButton.disabled = !this.plugin.service.canUndo;
     const filterToggle = this.contentEl.querySelector<HTMLElement>('.tp-filters-toggle');
-    filterToggle?.setAttribute('aria-pressed', String(Boolean(this.area || this.project)));
+    filterToggle?.classList.toggle(
+      'tp-filter-active',
+      Boolean(this.query || this.area || this.project),
+    );
 
     this.renderFilterChips();
     this.rememberState();
     const records = this.filtered();
-    const tasks = records.filter((t) => t.kind !== 'subscription');
+    const tasks = records.filter((t) => t.kind !== 'subscription' && t.kind !== 'payment');
     const today = day();
     const headerDate = this.contentEl.querySelector<HTMLTimeElement>('.tp-header-date');
     if (headerDate && headerDate.dateTime !== today) {
@@ -839,50 +722,25 @@ export class PlannerView extends ItemView {
         this.plugin.manifest?.author || 'Tiny Planner contributors',
         this.plugin.manifest?.version || '',
       );
-    if (this.tab === 'today') {
-      const sections = todayItems(tasks, today, {
-        overdue: this.limits.get('overdue') || 60,
-        today: this.limits.get('today') || 60,
-      });
-      this.section(
-        this.w.overdue,
-        sections.overdue,
-        'overdue',
-        false,
-        this.main,
-        sections.counts.overdue,
-      );
-      this.section(this.w.today, sections.today, 'today', false, this.main, sections.counts.today);
-      if (!sections.overdue.length && !sections.today.length) this.empty();
-    }
-    if (this.tab === 'inbox')
-      this.section(
-        '',
-        sortItems(
-          tasks
-            .filter((t) => !t.project || !this.plugin.repo.project(t.project))
-            .map((t) => taskItem(t, today)),
-        ),
-        'inbox',
-        true,
-      );
-    if (this.tab === 'subscriptions') this.expenses(records);
-    if (this.tab === 'upcoming') {
-      for (let i = 0; i < 7; i++) {
-        const d = addDays(today, i);
-        const items = tasks.flatMap((t) => calendarItems(t, d, d));
-        this.section(this.pretty(d), sortItems(items, true), d);
+    if (this.tab === 'today') this.renderToday(tasks, today);
+    if (this.tab === 'inbox') {
+      const unassigned: Occurrence[] = [];
+      const assigned: Occurrence[] = [];
+      for (const task of tasks) {
+        if (task.status !== 'backlog' || task.scheduled || task.due || task.workDates?.length)
+          continue;
+        const group =
+          task.project && this.plugin.repo.project(task.project) ? assigned : unassigned;
+        group.push(taskItem(task, today));
       }
-      if (!this.main.childElementCount) this.empty();
+      this.inboxTools([...unassigned, ...assigned]);
+      this.section(this.w.noProject, sortItems(unassigned), 'inbox-unassigned');
+      this.section(this.w.inGoals, sortItems(assigned), 'inbox-assigned');
+      if (!unassigned.length && !assigned.length) this.empty();
     }
-    if (this.tab === 'calendar')
-      this.calendar(
-        tasks,
-        records.filter((t) => t.kind === 'subscription'),
-      );
-    if (this.tab === 'today') this.workloadPanel(tasks, [today]);
+    if (this.tab === 'calendar') this.calendar(tasks, this.showCalendarPayments ? records : []);
     if (this.tab === 'projects') this.projects(tasks);
-    if (this.tab === 'kanban') this.board(tasks);
+    if (this.tab === 'payments') this.expenses(records, today);
     if (this.tab === 'statistics') {
       const modes = el(this.main, 'div', 'tp-stat-modes');
       modes.setAttribute('role', 'group');
@@ -899,68 +757,44 @@ export class PlannerView extends ItemView {
               ?.focus({ preventScroll: true });
           },
         );
+        const icon = el(b, 'span', 'tp-stat-mode-icon');
+        icon.setAttribute('aria-hidden', 'true');
+        setIcon(icon, mode === 'business' ? 'chart-no-axes-combined' : 'wallet');
+        b.prepend(icon);
         b.dataset.statsMode = mode;
         b.setAttribute('aria-pressed', String(this.statsMode === mode));
       }
       if (this.statsMode === 'finance') {
+        const data = financialAnalytics(records, today, this.financeState.days);
+        periodHeading(
+          this.main,
+          `${this.pretty(data.from)} — ${this.pretty(data.to)}`,
+          this.financeState,
+          this.w,
+          () => this.refreshPeriod(this.financeState),
+          this.main,
+        );
         financeDashboard(
           this.main,
-          records,
-          today,
+          data,
           this.financeState,
           this.w,
           this.locale(),
           this.plugin.settings.dateFormat,
           () => this.refreshPeriod(this.financeState),
-          (t) => this.expenseProject(t),
-          () => {
-            this.tab = 'subscriptions';
-            this.expenseMode = 'payments';
-            this.build();
-          },
+          (task) => this.expenseProject(task),
         );
-        this.budgetPanel(records);
       }
       if (this.statsMode === 'business') {
-        const snap = this.plugin.repo.snapshot();
-        const matching = new Set(tasks.map((t) => t.project));
-        const q = this.query.trim().toLocaleLowerCase();
-        const projects = snap.projects
-          .filter(
-            (p) =>
-              (!this.area || p.area === this.area) &&
-              (!this.project || p.path === this.project) &&
-              (!q ||
-                matching.has(p.path) ||
-                this.plugin.projectLabel(p).toLocaleLowerCase().includes(q)),
-          )
-          .sort((a, b) => a.title.localeCompare(b.title) || a.path.localeCompare(b.path));
         dashboard(
           this.main,
-          analytics(
-            tasks,
-            projects,
-            today,
-            this.dashboardState.days,
-            new Set(snap.projects.map((p) => p.path)),
-          ),
+          analytics(tasks, [], today, this.dashboardState.days),
           this.dashboardState,
           this.w,
           this.locale(),
-          !!(q || this.area || this.project),
           () => this.refreshPeriod(this.dashboardState),
-          (p) => new EntityModal(this.plugin, 'project', p).open(),
-          (p) => this.plugin.projectLabel(p),
           this.plugin.settings.dateFormat,
         );
-        const workload = el(this.main, 'details', 'tp-stats-disclosure tp-week-workload');
-        el(workload, 'summary', '', this.w.workloadThisWeek);
-        this.workloadPanel(
-          tasks,
-          Array.from({ length: 7 }, (_, i) => addDays(calendarPeriod(today, 7).from, i)),
-        );
-        const panel = this.main.querySelector('.tp-workload-panel');
-        if (panel) workload.appendChild(panel);
       }
     }
     if (focusedRow && focusedLabel) {
@@ -973,7 +807,7 @@ export class PlannerView extends ItemView {
       );
       target?.focus({ preventScroll: true });
     }
-    if (this.tab === 'kanban' && focusedBoardPage) {
+    if (this.tab === 'today' && this.todayMode === 'board' && focusedBoardPage) {
       const pager = [...this.main.querySelectorAll<HTMLElement>('.tp-board-pager')].find(
         (n) => n.dataset.status === focusedBoardPage,
       );
@@ -981,7 +815,7 @@ export class PlannerView extends ItemView {
         ?.querySelector<HTMLButtonElement>('button:not(:disabled)')
         ?.focus({ preventScroll: true });
     }
-    if (this.tab === 'kanban' && focusedCard) {
+    if (this.tab === 'today' && this.todayMode === 'board' && focusedCard) {
       const card = [...this.main.querySelectorAll<HTMLElement>('.tp-board-card')].find(
         (n) =>
           n.dataset.path === focusedCard.dataset.path && n.dataset.key === focusedCard.dataset.key,
@@ -993,7 +827,6 @@ export class PlannerView extends ItemView {
     if (this.tab === 'statistics') {
       let target: HTMLElement | null = null;
       if (focusedPeriod) target = this.main.querySelector(`[data-period="${focusedPeriod}"]`);
-      if (focusedPage) target = this.main.querySelector(`[data-page-action="${focusedPage}"]`);
       if (focusedDetails) target = this.main.querySelector('.tp-activity-details > summary');
       if (
         target instanceof this.contentEl.ownerDocument.defaultView!.HTMLButtonElement &&
@@ -1031,166 +864,17 @@ export class PlannerView extends ItemView {
       node.scrollLeft = left;
     }
   }
-  private workloadPanel(
-    tasks: Task[],
-    dates: string[],
-    precomputed?: Map<string, ReturnType<typeof dayLoad>>,
-  ): void {
-    const capacity = this.plugin.settings.dailyCapacityMinutes ?? 480;
-    const byDate = precomputed ?? dayLoads(tasks, dates, capacity);
-    const loads = dates
-      .map((date) => byDate.get(date))
-      .filter((load): load is ReturnType<typeof dayLoad> => !!load);
-    const panel = el(this.main, 'section', 'tp-workload-panel');
-    const heading = el(panel, 'div', 'tp-workload-heading');
-    el(heading, 'h2', '', this.w.workload);
-    if (this.tab !== 'calendar' && dates.length > 1)
-      el(
-        heading,
-        'span',
-        'tp-muted tp-period-range',
-        `${this.pretty(dates[0]!)} — ${this.pretty(dates.at(-1)!)}`,
-      );
-    const total = loads.reduce((n, d) => n + d.minutes, 0);
-    // Daily counts already include recurring occurrences. One-off work on several
-    // dates contributes once to the period's task count, so subtract duplicates.
-    const selectedDates = new Set(dates);
-    let unestimated = loads.reduce((count, load) => count + load.unestimated, 0);
-    for (const task of tasks) {
-      if (
-        task.recurrence ||
-        task.plannedMinutes ||
-        !isActive(task.status) ||
-        task.kind === 'payment' ||
-        task.kind === 'subscription'
-      )
-        continue;
-      const selected = workDays(task).filter((date) => selectedDates.has(date)).length;
-      unestimated -= Math.max(0, selected - 1);
-    }
-    panel.dataset.plannedMinutes = String(total);
-    panel.dataset.unestimatedTasks = String(unestimated);
-    el(
-      panel,
-      'strong',
-      '',
-      total || !unestimated
-        ? `${this.w.workloadPlanned}: ${this.duration(total)}`
-        : this.w.workloadNoEstimates,
-    );
-    if (dates.length === 1)
-      el(panel, 'span', 'tp-muted', `${this.w.workloadAvailable}: ${this.duration(capacity)}`);
-
-    if (unestimated)
-      el(panel, 'span', 'tp-muted', `${this.w.workloadUnknownTasks}: ${unestimated}`);
-    const overloaded = loads.filter((d) => d.over).length;
-    if (overloaded)
-      el(panel, 'span', 'tp-load-over', `${this.w.workloadOverloadedDays}: ${overloaded}`);
-    if (dates.length === 1 && total > 0) {
-      const meter = el(panel, 'progress');
-      meter.max = Math.max(1, capacity);
-      meter.value = Math.min(total, meter.max);
-      meter.setAttribute('aria-label', this.w.workload);
-      meter.classList.toggle('tp-load-over', total > capacity);
-    }
-  }
-
-  private budgetPanel(tasks: Task[]): void {
-    const snap = this.plugin.repo.snapshot(),
-      bounds = calendarPeriod(day(), this.financeState.days);
-    const scopes = budgetReport(
-      tasks,
-      snap.projects.filter(
-        (p) => (!this.project || p.path === this.project) && (!this.area || p.area === this.area),
-      ),
-      snap.areas.filter((a) => (!this.area || a.path === this.area) && !this.project),
-      bounds.from,
-      bounds.to,
-    );
-    const panel = el(this.main, 'section', 'tp-stats-panel tp-budget-panel');
-    datedHeading(panel, this.w.budgets, `${this.pretty(bounds.from)} — ${this.pretty(bounds.to)}`);
-    const configure = select(
-      panel,
-      [
-        ['', this.w.editBudget],
-        ...snap.areas.map(
-          (a) => ['area:' + a.path, this.w.area + ' · ' + a.title] as [string, string],
-        ),
-        ...[...snap.projects]
-          .sort((a, b) => this.plugin.compareProjects(a, b))
-          .map(
-            (p) =>
-              ['project:' + p.path, this.w.project + ' · ' + this.plugin.projectLabel(p)] as [
-                string,
-                string,
-              ],
-          ),
-      ],
-      '',
-    );
-    configure.dataset.budgetConfigure = 'true';
-    configure.setAttribute('aria-label', this.w.editBudget);
-    configure.addEventListener('change', () => {
-      const value = configure.value;
-      const entity = value.startsWith('area:')
-        ? snap.areas.find((a) => a.path === value.slice(5))
-        : snap.projects.find((p) => p.path === value.slice(8));
-      if (entity)
-        new EntityModal(this.plugin, value.startsWith('area:') ? 'area' : 'project', entity).open();
-      setSelectValue(configure, '');
-    });
-    if (!scopes.length) el(panel, 'p', 'tp-muted', this.w.noBudgets);
-    for (const data of scopes) {
-      const row = el(panel, 'article', 'tp-budget-card');
-      row.dataset.path = data.scope.path;
-      const heading = el(row, 'div', 'tp-stats-heading');
-      el(
-        heading,
-        'h3',
-        '',
-        data.scope.scope === 'project'
-          ? this.plugin.projectLabel(data.scope as Project)
-          : data.scope.title,
-      );
-      button(
-        heading,
-        this.w.editBudget,
-        () => new EntityModal(this.plugin, data.scope.scope, data.scope).open(),
-        'tp-text-button',
-      );
-      const values = el(row, 'dl', 'tp-budget-values');
-      for (const [label, n] of [
-        [this.w.budgetLimit, data.limit],
-        [this.w.budgetSpent, data.spent],
-        [this.w.budgetPlanned, data.forecast],
-        [this.w.budgetRemaining, data.remaining],
-        [this.w.budgetCommitted, data.committed],
-      ] as [string, number][]) {
-        el(values, 'dt', '', label);
-        const value = el(values, 'dd', '', money(n, data.currency, this.locale()));
-        if (n < 0) value.classList.add('tp-budget-over');
-      }
-      const meter = el(row, 'progress');
-      meter.max = Math.max(1, data.limit);
-      meter.value = Math.min(data.spent, meter.max);
-      meter.setAttribute('aria-label', this.w.budgets + ' · ' + data.scope.title);
-      meter.classList.toggle('tp-load-over', data.spent > data.limit);
-      if (data.other.length)
-        el(row, 'p', 'tp-warning', `${this.w.budgetOther}: ${data.other.join(', ')}`);
-      if (data.unpriced) el(row, 'p', 'tp-warning', `${this.w.unpricedPayments}: ${data.unpriced}`);
-    }
-  }
   private expenseProject(task: Task): string {
     const project = this.plugin.repo.project(task.project);
     return project
       ? this.plugin.projectLabel(project)
       : task.project
         ? this.w.unresolved + ' · ' + task.project
-        : this.w.noProject;
+        : this.plugin.repo.areaTitle(task.expenseArea || '') || this.w.noProject;
   }
   private editExpense(entry: Expense): void {
     if (entry.task.kind === 'subscription') new SubscriptionModal(this.plugin, entry.task).open();
-    else new TaskModal(this.plugin, entry.item || taskItem(entry.task, day())).open();
+    else new PaymentModal(this.plugin, entry.item || taskItem(entry.task, day())).open();
   }
   private undoExpense(entry: Expense): void {
     if (entry.task.kind === 'subscription')
@@ -1201,8 +885,21 @@ export class PlannerView extends ItemView {
     this.dashboardState.days = this.financeState.days = state.days;
     this.render();
   }
-  private expenses(records: Task[]): void {
-    const sections = el(this.main, 'div', 'tp-expense-modes tp-stat-modes');
+  private expenses(records: Task[], today: string): void {
+    const toolbar = el(this.main, 'div', 'tp-finance-toolbar');
+    const workspace = el(this.main, 'div', 'tp-expenses-workspace');
+    const sections = el(toolbar, 'div', 'tp-expense-modes tp-stat-modes');
+    const actions = el(toolbar, 'div', 'tp-finance-actions');
+    const subscriptions = this.expenseMode === 'subscriptions';
+    button(
+      actions,
+      subscriptions ? this.w.addSubscription : this.w.addPayment,
+      () => {
+        if (subscriptions) new SubscriptionModal(this.plugin).open();
+        else new PaymentModal(this.plugin, undefined, this.area, this.project).open();
+      },
+      'mod-cta',
+    );
     sections.setAttribute('role', 'group');
     sections.setAttribute('aria-label', this.w.expenseSections);
     for (const mode of ['payments', 'subscriptions'] as const) {
@@ -1220,130 +917,173 @@ export class PlannerView extends ItemView {
       choice.dataset.expenseMode = mode;
       choice.setAttribute('aria-pressed', String(this.expenseMode === mode));
     }
-    if (this.expenseMode === 'subscriptions') {
-      this.subscriptions(records.filter((t) => t.kind === 'subscription'));
+    if (subscriptions) {
+      this.subscriptions(
+        workspace,
+        records.filter((t) => t.kind === 'subscription'),
+      );
       return;
     }
-    const data = financialAnalytics(records, day(), this.financeState.days);
-    const range = `${this.pretty(data.from)} — ${this.pretty(data.to)}`;
-    const header = periodHeading(
-      this.main,
-      this.w.payments,
-      range,
+    const { from, to } = calendarPeriod(today, this.financeState.days);
+    const actual = actualExpenses(records);
+    const history = actual.filter((entry) => entry.date >= from && entry.date <= to);
+    const planned = plannedExpenses(records, from, to);
+    periodHeading(
+      workspace,
+      `${this.pretty(from)} — ${this.pretty(to)}`,
       this.financeState,
       this.w,
       () => this.refreshPeriod(this.financeState),
       this.main,
     );
-    const analyticsLink = button(
-      header,
-      this.w.expensesAnalytics,
-      () => {
-        this.tab = 'statistics';
-        this.statsMode = 'finance';
-        this.build();
-      },
-      'tp-text-button',
-    );
-    analyticsLink.dataset.expensesAnalytics = 'true';
-    const ledger = el(this.main, 'div', 'tp-expense-ledger');
+    const ledger = el(workspace, 'div', 'tp-expense-ledger');
     const payments = records.filter((t) => t.kind === 'payment');
-    const history = data.actual;
-    expenseHistory(
-      ledger,
-      history,
-      this.w,
-      this.locale(),
-      this.plugin.settings.dateFormat,
-      (t) => this.expenseProject(t),
-      (e) => this.editExpense(e),
-      (e) => this.undoExpense(e),
-      this.limits.get('expense-history') || 40,
-      () => {
-        this.limits.set('expense-history', (this.limits.get('expense-history') || 40) + 40);
-        this.render();
-      },
-      range,
-    );
-    const plan = el(ledger, 'section', 'tp-finance-plan tp-stats-panel');
-    datedHeading(plan, this.w.forecast, range);
-    ledger.prepend(plan);
-    const planList = el(plan, 'div', 'tp-task-list');
-    for (const e of data.planned.slice(0, this.financeState.limit)) {
-      if (e.item) {
-        this.row(planList, e.item);
-        continue;
-      }
-      const row = el(planList, 'div', 'tp-expense-record');
-      button(row, e.task.title, () => this.editExpense(e), 'tp-text-button');
-      el(row, 'span', 'tp-muted', `${this.pretty(e.date)} · ${this.expenseProject(e.task)}`);
-      el(
-        row,
-        'strong',
-        '',
-        e.amount === null ? this.w.unpriced : money(e.amount, e.currency, this.locale()),
-      );
+    const historyLimit = this.limits.get('expense-history') ?? 40;
+    this.paymentSection(ledger, planned, false, this.financeState.limit, () => {
+      this.financeState.limit += 40;
+      this.render();
+    });
+    this.paymentSection(ledger, history, true, historyLimit, () => {
+      this.limits.set('expense-history', historyLimit + 40);
+      this.render();
+    });
+    if (!history.length && !planned.length) {
+      ledger.replaceChildren();
+      const empty = el(ledger, 'div', 'tp-expense-empty');
+      const icon = el(empty, 'span', 'tp-expense-empty-icon');
+      icon.setAttribute('aria-hidden', 'true');
+      setIcon(icon, 'wallet');
+      const filtered = Boolean(this.query.trim() || this.area || this.project);
+      el(empty, 'p', '', filtered ? this.w.emptyFiltered : this.w.paymentsEmpty);
     }
-    if (!data.planned.length) el(plan, 'p', 'tp-muted', this.w.forecastEmpty);
-    if (data.planned.length > this.financeState.limit)
-      button(plan, this.w.showMore, () => {
+    const outside = boardItems(payments, today, 'all');
+    const unresolved = outside.filter((item) => isActive(item.status));
+    const overdue = unresolved.filter((item) => item.date && item.date < from);
+    const later = unresolved.filter((item) => item.date > to);
+    const undated = unresolved.filter((item) => !item.date);
+    const failed = outside.filter((item) => item.status === 'failed');
+    const otherHistory = actual.filter((entry) => entry.date < from || entry.date > to);
+    if (!(overdue.length || later.length || undated.length || failed.length || otherHistory.length))
+      return;
+    const issues = el(workspace, 'details', 'tp-stats-disclosure tp-payment-issues');
+    issues.open = this.paymentArchiveOpen;
+    el(issues, 'summary', '', this.w.otherPayments);
+    populateOnOpen(issues, () => {
+      for (const [label, items] of [
+        [this.w.overduePayments, sortItems(overdue)],
+        [this.w.laterPayments, later],
+        [this.w.undatedPayments, undated],
+        [this.w.paymentFailed, failed],
+      ] as const) {
+        if (!items.length) continue;
+        const section = el(issues, 'section', 'tp-payment-issue-group');
+        el(section, 'h3', '', label);
+        for (const item of items.slice(0, this.financeState.limit))
+          this.paymentRecord(section, {
+            task: item.task,
+            item,
+            date: item.date,
+            key: item.key,
+            ...expenseValue(item),
+          });
+        if (items.length > this.financeState.limit)
+          button(section, this.w.showMore, () => {
+            this.financeState.limit += 40;
+            this.render();
+          });
+      }
+      this.paymentSection(issues, otherHistory, true, this.financeState.limit, () => {
         this.financeState.limit += 40;
         this.render();
       });
-    const issues = el(this.main, 'details', 'tp-stats-disclosure tp-payment-issues');
-    el(issues, 'summary', '', this.w.paymentIssues);
-    const unresolved = boardItems(payments, day(), 'all').filter((i) => isActive(i.status));
-    const overdue = unresolved.filter((i) => i.date && i.date < data.from);
-    if (overdue.length)
-      this.section(this.w.overduePayments, sortItems(overdue), 'expense-overdue', true, issues);
-    const undated = unresolved.filter((i) => !i.date);
-    if (undated.length)
-      this.section(this.w.undatedPayments, undated, 'expense-undated', true, issues);
-    const unknown = actualExpenses(records).filter((e) => !e.date);
-    if (unknown.length) {
-      const details = el(issues, 'details', 'tp-stats-disclosure');
-      el(details, 'summary', '', `${this.w.undatedExpenses} · ${unknown.length}`);
-      expenseHistory(
-        details,
-        unknown,
-        this.w,
-        this.locale(),
-        this.plugin.settings.dateFormat,
-        (t) => this.expenseProject(t),
-        (e) => this.editExpense(e),
-        (e) => this.undoExpense(e),
-        this.financeState.limit,
-        () => {
-          this.financeState.limit += 40;
-          this.render();
-        },
+    });
+  }
+  private paymentSection(
+    parent: HTMLElement,
+    entries: Expense[],
+    paid: boolean,
+    limit: number,
+    more: () => void,
+  ): void {
+    if (!entries.length) return;
+    const section = el(parent, 'section', paid ? 'tp-expense-history' : 'tp-finance-plan');
+    const heading = el(section, 'div', 'tp-payment-section-heading');
+    el(heading, 'h2', '', paid ? this.w.expenseHistory : this.w.forecast);
+    if (entries.length > 1) {
+      const amounts = expenseTotals(entries);
+      if (amounts.size) {
+        const totals = el(heading, 'div', 'tp-payment-totals');
+        for (const [currency, amount] of amounts)
+          el(totals, 'span', '', money(amount, currency, this.locale()));
+      }
+    }
+    for (const entry of entries.slice(0, limit)) this.paymentRecord(section, entry, paid);
+    if (entries.length > limit) button(section, this.w.showMore, more);
+  }
+  private paymentRecord(parent: HTMLElement, entry: Expense, paid = false): void {
+    const row = el(parent, 'div', 'tp-expense-record tp-payment-row');
+    row.dataset.path = entry.task.path;
+    row.dataset.key = entry.key;
+    row.dataset.paymentStatus = paid
+      ? 'paid'
+      : entry.item?.status === 'failed'
+        ? 'failed'
+        : 'planned';
+    const mark = el(row, 'span', 'tp-payment-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    setIcon(
+      mark,
+      paid ? 'circle-check' : entry.task.kind === 'subscription' ? 'repeat' : 'calendar-clock',
+    );
+    const body = el(row, 'div', 'tp-payment-row-body');
+    button(body, entry.task.title, () => this.editExpense(entry), 'tp-payment-title');
+    const project = this.expenseProject(entry.task);
+    const context = el(body, 'div', 'tp-payment-context');
+    el(context, 'span', '', entry.date ? this.pretty(entry.date) : this.w.noDate);
+    if (project !== this.w.noProject) el(context, 'span', '', project);
+    const price = el(
+      row,
+      'strong',
+      'tp-payment-price',
+      entry.amount === null ? '—' : money(entry.amount, entry.currency, this.locale()),
+    );
+    if (entry.amount === null) {
+      price.classList.add('tp-muted');
+      price.title = this.w.unpriced;
+      price.setAttribute('aria-label', this.w.unpriced);
+    }
+    const item = entry.item;
+    if (paid) {
+      iconButton(
+        row,
+        'undo-2',
+        this.w.removeCharge,
+        () => this.undoExpense(entry),
+        'tp-payment-action',
+      );
+    } else if (item && (!item.recurring || item.key)) {
+      const failed = item.status === 'failed';
+      iconButton(
+        row,
+        failed ? 'rotate-ccw' : 'check',
+        failed ? this.w.returnToPlan : this.w.recordCharge,
+        () => this.perform(() => this.plugin.service.status(item, failed ? 'todo' : 'done')),
+        'tp-payment-action',
       );
     }
-    const other = boardItems(payments, day(), 'all').filter(
-      (i) => !isActive(i.status) && i.status !== 'done',
-    );
-    if (other.length) this.section(this.w.paymentFailed, other, 'expense-failed', true, issues);
-    if (!overdue.length && !undated.length && !unknown.length && !other.length) issues.remove();
   }
-  private subscriptions(tasks: Task[]): void {
+  private subscriptions(parent: HTMLElement, tasks: Task[]): void {
     const totals = monthlyCosts(tasks);
-    const summary = el(this.main, 'section', 'tp-subscription-summary');
+    const summary = el(parent, 'section', 'tp-subscription-summary');
     const summaryHeading = el(summary, 'div', 'tp-subscription-summary-heading');
     el(summaryHeading, 'h2', '', this.w.monthlyEstimate);
     const totalList = el(summary, 'div', 'tp-subscription-totals');
-    const money = (amount: number, currency: string) =>
-      new Intl.NumberFormat(this.locale(), {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-      }).format(amount) +
-      ' ' +
-      currency;
     for (const [currency, amount] of totals)
       el(
         el(totalList, 'div', 'tp-subscription-cost'),
         'strong',
         'tp-cost-total',
-        money(amount, currency),
+        money(amount, currency, this.locale()),
       );
     if (!totals.size) el(totalList, 'p', 'tp-muted', '—');
     const unpriced = tasks.filter((t) => t.subscriptionActive && t.amount === null).length;
@@ -1379,12 +1119,12 @@ export class PlannerView extends ItemView {
     this.limits.set('subscriptions', page);
     if (!matching.length)
       el(
-        this.main,
+        parent,
         'p',
         'tp-empty',
         tasks.length ? this.w.subscriptionsNoMatch : this.w.subscriptionsEmpty,
       );
-    const list = el(this.main, 'div', 'tp-subscription-list');
+    const list = el(parent, 'div', 'tp-subscription-list');
     for (const t of matching.slice(page * size, (page + 1) * size)) {
       const row = el(list, 'article', 'tp-subscription');
       row.dataset.active = String(t.subscriptionActive);
@@ -1404,7 +1144,12 @@ export class PlannerView extends ItemView {
       const project = this.plugin.repo.project(t.project);
       if (project) el(meta, 'span', '', this.plugin.projectLabel(project));
       const price = el(row, 'div', 'tp-subscription-price');
-      el(price, 'strong', '', t.amount === null ? this.w.unpriced : money(t.amount, t.currency));
+      el(
+        price,
+        'strong',
+        '',
+        t.amount === null ? this.w.unpriced : money(t.amount, t.currency, this.locale()),
+      );
       if (t.amount !== null)
         el(
           price,
@@ -1416,55 +1161,44 @@ export class PlannerView extends ItemView {
               : this.w.billingMonth
             ).toLocaleLowerCase(),
         );
-      const actions = el(row, 'div', 'tp-subscription-actions');
-      button(
-        actions,
+      const menu = el(row, 'details', 'tp-subscription-menu');
+      const summary = el(menu, 'summary', 'tp-board-menu-toggle');
+      summary.setAttribute('aria-label', `${this.w.taskDetails}: ${t.title}`);
+      setIcon(summary, 'ellipsis-vertical');
+      menu.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !menu.open) return;
+        event.preventDefault();
+        menu.open = false;
+        summary.focus();
+      });
+      const actions = el(menu, 'div', 'tp-subscription-actions');
+      const action = (label: string, run: () => void, className = '') =>
+        button(
+          actions,
+          label,
+          () => {
+            menu.open = false;
+            summary.focus({ preventScroll: true });
+            run();
+          },
+          className,
+        );
+      action(
         this.w.editSubscription,
         () => new SubscriptionModal(this.plugin, t).open(),
         'tp-subscription-edit',
       );
-      button(
-        actions,
-        this.w.recordCharge,
-        () => new ChargeModal(this.plugin, t).open(),
-        'tp-text-button',
-      );
-      const toggle = button(
-        actions,
-        t.subscriptionActive ? this.w.subscriptionCancelAction : this.w.subscriptionResumeAction,
-        () => {
-          toggle.disabled = true;
-          this.perform(async () => {
-            try {
-              await this.plugin.service.subscriptionActive(t, !t.subscriptionActive);
-            } finally {
-              toggle.disabled = false;
-            }
-          });
-        },
+      action(this.w.recordCharge, () => new ChargeModal(this.plugin, t).open());
+      action(
+        t.subscriptionActive ? this.w.cancelSubscription : this.w.resumeSubscription,
+        () => this.perform(() => this.plugin.service.subscriptionActive(t, !t.subscriptionActive)),
         'tp-subscription-toggle',
       );
-      stabilizeButton(toggle, [this.w.subscriptionCancelAction, this.w.subscriptionResumeAction]);
-      const toggleLabel = t.subscriptionActive
-        ? this.w.cancelSubscription
-        : this.w.resumeSubscription;
-      toggle.setAttribute('aria-label', toggleLabel);
-      toggle.title = toggleLabel;
-      iconButton(actions, 'file-text', this.w.note, () => this.plugin.openNote(t.path));
-      iconButton(actions, 'trash-2', this.w.remove, () =>
-        new DeleteModal(this.plugin, {
-          task: t,
-          key: '',
-          date: '',
-          end: '',
-          status: t.status,
-          minutes: 0,
-          recurring: false,
-        }).open(),
-      );
+      action(this.w.note, () => this.plugin.openNote(t.path));
+      action(this.w.remove, () => new DeleteModal(this.plugin, taskItem(t, day())).open());
     }
     if (pages > 1) {
-      const pager = el(this.main, 'div', 'tp-board-pager');
+      const pager = el(parent, 'div', 'tp-board-pager');
       const prev = button(pager, '←', () => {
         this.limits.set('subscriptions', page - 1);
         this.render();
@@ -1480,71 +1214,76 @@ export class PlannerView extends ItemView {
       next.setAttribute('aria-label', this.w.nextPage);
     }
   }
-  private board(tasks: Task[]): void {
-    const controls = el(this.main, 'div', 'tp-board-controls');
-    const scope = select(
-      controls,
-      [
-        ['today', this.w.today],
-        ['week', this.w.week],
-        ['month', this.w.month],
-        ['all', this.w.allItems],
-        ['undated', this.w.noDate],
-      ],
-      this.boardScope,
+  private renderToday(tasks: Task[], today: string): void {
+    const modes = el(this.main, 'div', 'tp-today-modes tp-stat-modes');
+    modes.setAttribute('role', 'group');
+    modes.setAttribute('aria-label', this.w.today);
+    for (const [mode, label] of [
+      ['list', this.w.listView],
+      ['board', this.w.boardView],
+    ] as const) {
+      const choice = button(modes, label, () => {
+        this.todayMode = mode;
+        this.render();
+        this.main.querySelector<HTMLElement>(`[data-today-mode=${mode}]`)?.focus();
+      });
+      choice.dataset.todayMode = mode;
+      choice.setAttribute('aria-pressed', String(this.todayMode === mode));
+    }
+    const sections = todayItems(
+      tasks,
+      today,
+      this.todayMode === 'board'
+        ? undefined
+        : {
+            overdue: this.limits.get('overdue') || 60,
+            today: this.limits.get('today') || 60,
+          },
+      true,
     );
-    scope.dataset.boardScope = 'true';
-    scope.setAttribute('aria-label', this.w.period);
-    scope.addEventListener('change', () => {
-      this.boardScope = scope.value as BoardScope;
-      this.limits.clear();
-      this.build();
-      this.main.querySelector<HTMLElement>('[data-board-scope]')?.focus({ preventScroll: true });
-    });
-    const undated = tasks.filter((t) => !t.scheduled && !t.due).length;
-    const noDate = button(controls, `${this.w.noDate} · ${undated}`, () => {
-      this.boardScope = 'undated';
-      this.limits.clear();
-      this.build();
-    });
-    noDate.setAttribute('aria-pressed', String(this.boardScope === 'undated'));
-    const itemsInScope = boardItems(tasks, day(), this.boardScope);
-    el(controls, 'small', 'tp-muted', `${itemsInScope.length} / ${tasks.length}`);
-    if (!['all', 'undated'].includes(this.boardScope)) {
-      const range = boardWindow(this.boardScope, day());
-      el(
-        controls,
-        'span',
-        'tp-muted tp-period-range tp-board-range',
-        `${this.pretty(range[0])} — ${this.pretty(range[1])}`,
+    if (sections.overdue.length) {
+      const overdue = el(this.main, 'details', 'tp-today-overdue');
+      overdue.open = this.overdueOpen;
+      el(overdue, 'summary', '', `${this.w.overdue} · ${sections.counts.overdue}`);
+      overdue.addEventListener('toggle', () => {
+        if (overdue.isConnected) this.overdueOpen = overdue.open;
+      });
+      populateOnOpen(overdue, () =>
+        this.section('', sections.overdue, 'overdue', false, overdue, sections.counts.overdue),
       );
     }
+    if (this.todayMode === 'board') this.board(sections.today);
+    else if (sections.today.length)
+      this.section('', sections.today, 'today', false, this.main, sections.counts.today);
+    else this.empty();
+  }
+  private board(itemsInScope: Occurrence[]): void {
     const board = el(this.main, 'div', 'tp-board');
-    const groups = new Map<Status, Occurrence[]>(STATUSES.map((s) => [s, []]));
-    for (const item of itemsInScope) groups.get(item.status)!.push(item);
+    const columns = ['todo', 'in-progress', 'done'] as const;
+    const groups = new Map<Status, Occurrence[]>(columns.map((s) => [s, []]));
+    for (const item of itemsInScope)
+      groups.get(isActive(item.status) ? item.status : 'done')?.push(item);
     let dragged: Occurrence | undefined;
+    const permits = (item: Occurrence, status: Status) =>
+      taskStatusForDate(
+        status,
+        Boolean(item.date || item.task.workDates?.length || item.recurring),
+      ) === status;
     const pageSize = 12;
-    for (const status of STATUSES) {
+    for (const status of columns) {
       const items = groups.get(status)!;
       const column = el(board, 'section', 'tp-board-column');
       column.dataset.status = status;
       const heading = el(column, 'div', 'tp-board-heading');
-      el(heading, 'h2', '', this.w[status]);
-      el(heading, 'span', 'tp-muted', String(items.length));
-      button(heading, '+', () =>
-        new TaskModal(this.plugin, undefined, {
-          project: this.project,
-          status,
-          scheduled: ['all', 'undated'].includes(this.boardScope) ? '' : day(),
-        }).open(),
-      ).setAttribute('aria-label', `${this.w.add} · ${this.w[status]}`);
+      el(heading, 'h2', '', status === 'done' ? this.w.closedColumn : this.w[status]);
+      el(heading, 'span', 'tp-board-count', String(items.length));
       const key = 'board:' + status;
       const pages = Math.max(1, Math.ceil(items.length / pageSize));
       const page = Math.min(this.limits.get(key) || 0, pages - 1);
       this.limits.set(key, page);
-      if (!items.length) el(column, 'p', 'tp-board-empty tp-muted', this.w.boardEmpty);
       for (const item of items.slice(page * pageSize, (page + 1) * pageSize)) {
         const card = el(column, 'article', 'tp-board-card tp-' + item.status);
+        this.taskTargets.set(card, item);
         card.dataset.path = item.task.path;
         card.dataset.key = item.key;
         card.dataset.status = item.status;
@@ -1560,30 +1299,14 @@ export class PlannerView extends ItemView {
         if (item.task.scheduledTime)
           el(card, 'strong', 'tp-appointment-time', item.task.scheduledTime);
         this.kindBadge(heading, item.task.kind);
+        this.taskProgress(heading, item);
         if (item.task.priority !== 'normal') this.priorityBadge(heading, item.task.priority);
         const project = this.plugin.repo.project(item.task.project);
         if (project) el(card, 'small', 'tp-muted', this.plugin.projectLabel(project));
-        if (item.task.kind === 'payment') {
-          const value = expenseValue(item);
-          el(
-            card,
-            'strong',
-            'tp-payment-amount',
-            value.amount === null
-              ? this.w.unpriced
-              : money(value.amount, value.currency, this.locale()),
-          );
-        }
-        if (
-          item.status === 'done' &&
-          item.task.kind !== 'payment' &&
-          (item.task.plannedMinutes || item.minutes)
-        ) {
+        if (item.status === 'done' && item.minutes) {
           const times = el(card, 'div', 'tp-task-meta tp-board-times');
           this.taskTimes(times, item);
         }
-        if (item.task.description)
-          el(card, 'p', 'tp-board-description', item.task.description.slice(0, 180));
         if (item.date)
           el(
             card,
@@ -1597,33 +1320,27 @@ export class PlannerView extends ItemView {
         if (until) el(card, 'small', 'tp-muted', `${this.w.repeatUntil}: ${this.pretty(until)}`);
         const exhausted = item.recurring && !item.key;
         if (exhausted) el(card, 'small', 'tp-muted', this.w.noOccurrence);
-        const choice = select(
-          card,
-          STATUSES.map((s) => [
-            s,
-            item.task.kind === 'payment' && s === 'done'
-              ? this.w.paymentDone
-              : item.task.kind === 'payment' && s === 'failed'
-                ? this.w.paymentFailed
-                : this.w[s],
-          ]),
-          item.status,
-        );
-        choice.setAttribute('aria-label', `${this.w.status} · ${item.task.title}`);
-        choice.disabled = exhausted;
-        choice.addEventListener('change', () => {
-          const next = choice.value as Status;
-          choice.disabled = true;
-          this.perform(async () => {
-            try {
-              await this.plugin.service.status(item, next);
-            } finally {
-              if (choice.isConnected) {
-                choice.disabled = exhausted;
-                setSelectValue(choice, item.status);
-              }
-            }
-          });
+        const actions = el(card, 'details', 'tp-board-menu');
+        const summary = el(actions, 'summary', 'tp-board-menu-toggle');
+        summary.setAttribute('aria-label', `${this.w.taskDetails}: ${item.task.title}`);
+        setIcon(summary, 'ellipsis-vertical');
+        const panel = el(actions, 'div', 'tp-board-menu-actions');
+        for (const next of STATUSES) {
+          if (next === item.status || exhausted || !permits(item, next)) continue;
+          button(panel, this.w[next], () =>
+            this.perform(() => this.plugin.service.status(item, next)),
+          );
+        }
+        if (!exhausted)
+          button(panel, this.w.reschedule, () => new MoveModal(this.plugin, item).open());
+        button(panel, this.w.note, () => this.plugin.openNote(item.task.path));
+        button(panel, this.w.remove, () => new DeleteModal(this.plugin, item).open());
+        actions.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && actions.open) {
+            event.preventDefault();
+            actions.open = false;
+            summary.focus();
+          }
         });
         card.draggable = !exhausted;
         card.addEventListener('dragstart', (e) => {
@@ -1641,7 +1358,7 @@ export class PlannerView extends ItemView {
         });
       }
       column.addEventListener('dragover', (e) => {
-        if (!dragged) return;
+        if (!dragged || !permits(dragged, status)) return;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
         column.classList.add('tp-board-drop');
@@ -1654,7 +1371,7 @@ export class PlannerView extends ItemView {
           column.classList.remove('tp-board-drop');
       });
       column.addEventListener('drop', (e) => {
-        if (!dragged) return;
+        if (!dragged || !permits(dragged, status)) return;
         e.preventDefault();
         const item = dragged;
         dragged = undefined;
@@ -1683,18 +1400,16 @@ export class PlannerView extends ItemView {
     }
   }
   private kindBadge(parent: HTMLElement, kind: Task['kind']): void {
-    if (!['meeting', 'contact', 'payment', 'status'].includes(kind)) return;
+    if (!['meeting', 'contact', 'status'].includes(kind)) return;
     const badge = el(parent, 'span', 'tp-kind-badge');
     badge.dataset.kind = kind;
     badge.title = this.w[kind];
     badge.setAttribute('role', 'img');
     badge.setAttribute('aria-label', this.w[kind]);
-    if (kind === 'payment') badge.textContent = '$';
-    else
-      setIcon(
-        badge,
-        kind === 'meeting' ? 'users-round' : kind === 'contact' ? 'message-circle' : 'flag',
-      );
+    setIcon(
+      badge,
+      kind === 'meeting' ? 'users-round' : kind === 'contact' ? 'message-circle' : 'flag',
+    );
   }
   private priorityBadge(parent: HTMLElement, priority: 'low' | 'high'): void {
     const label = priority === 'high' ? this.w.highPriority : this.w.lowPriority;
@@ -1711,28 +1426,14 @@ export class PlannerView extends ItemView {
         ? this.w.emptyToday
         : this.tab === 'inbox'
           ? this.w.emptyInbox
-          : this.tab === 'upcoming'
-            ? this.w.emptyUpcoming
-            : this.tab === 'projects'
-              ? parent === this.main
-                ? this.w.emptyProjects
-                : this.w.emptyProject
-              : this.w.empty;
+          : this.tab === 'projects'
+            ? parent === this.main
+              ? this.w.emptyProjects
+              : this.w.emptyProject
+            : this.w.empty;
     const box = el(parent, 'div', 'tp-empty');
     el(box, 'p', '', message);
-    button(
-      box,
-      filtered ? this.w.clear : this.tab === 'projects' ? this.w.addProject : this.w.add,
-      () =>
-        filtered
-          ? this.clearFilters()
-          : this.tab === 'projects'
-            ? new EntityModal(this.plugin, 'project').open()
-            : new TaskModal(this.plugin, undefined, {
-                scheduled: this.tab === 'today' ? day() : '',
-              }).open(),
-      'tp-text-button',
-    );
+    if (filtered) button(box, this.w.clear, () => this.clearFilters(), 'tp-text-button');
   }
   private section(
     label: string,
@@ -1747,14 +1448,26 @@ export class PlannerView extends ItemView {
       return;
     }
     const section = el(parent, 'section', 'tp-section');
+    const inbox = key === 'inbox-unassigned' || key === 'inbox-assigned';
+    if (inbox) section.classList.add('tp-inbox-group');
+    if (key === 'overdue') section.classList.add('tp-section-overdue');
     if (label) {
       const head = el(section, 'div', 'tp-section-heading');
+      if (inbox) {
+        const icon = el(head, 'span', 'tp-inbox-group-icon');
+        icon.setAttribute('aria-hidden', 'true');
+        setIcon(icon, key === 'inbox-assigned' ? 'target' : 'inbox');
+      }
       el(head, 'h2', '', label);
       el(head, 'span', 'tp-count', String(total));
     }
     const limit = this.limits.get(key) || 60;
     const list = el(section, 'div', 'tp-task-list');
-    for (const item of items.slice(0, limit)) this.row(list, item);
+    const ordered =
+      this.tab === 'projects'
+        ? [...items].sort((a, b) => inProgressFirst(a.status, b.status))
+        : items;
+    for (const item of ordered.slice(0, limit)) this.row(list, item);
     if (total > limit)
       button(
         section,
@@ -1766,44 +1479,110 @@ export class PlannerView extends ItemView {
         'tp-show-more',
       );
   }
-  private row(parent: HTMLElement, item: Occurrence, compact = false): HTMLElement {
+  private inboxTools(items: Occurrence[]): void {
+    const eligible = items.filter((item) => !item.recurring);
+    const paths = new Set(eligible.map((item) => item.task.path));
+    for (const path of this.inboxSelection) if (!paths.has(path)) this.inboxSelection.delete(path);
+    if (!eligible.length) return;
+    const tools = el(this.main, 'div', 'tp-inbox-tools');
+    const selectTasks = iconButton(tools, 'list-checks', this.w.selectTasks, () => {
+      this.selectingInbox = !this.selectingInbox;
+      this.inboxSelection.clear();
+      this.render();
+      this.main.querySelector<HTMLElement>('[data-inbox-select]')?.focus({ preventScroll: true });
+    });
+    selectTasks.dataset.inboxSelect = 'true';
+    selectTasks.setAttribute('aria-pressed', String(this.selectingInbox));
+    if (this.selectingInbox) {
+      const edit = button(tools, `${this.w.editSelected} (${this.inboxSelection.size})`, () =>
+        new InboxBatchModal(
+          this.plugin,
+          eligible
+            .filter((item) => this.inboxSelection.has(item.task.path))
+            .map((item) => item.task),
+          (applied) => {
+            for (const path of applied) this.inboxSelection.delete(path);
+            this.render();
+          },
+        ).open(),
+      );
+      edit.disabled = this.inboxSelection.size === 0;
+    }
+  }
+
+  private taskProgress(heading: HTMLElement, item: Occurrence): HTMLElement | undefined {
+    if (item.recurring && !item.key) return;
+    const progress = el(heading, 'span', 'tp-task-progress');
+    for (const kind of ['checklist', 'blockers'] as const) {
+      const steps = occurrenceChecklist(item.task, item.recurring, item.key, kind);
+      if (!steps.length) continue;
+      const blockers = kind === 'blockers';
+      const label = blockers ? this.w.openBlockers : this.w.checklist;
+      const value = steps.filter((step) => step.done !== blockers).length;
+      const action = button(
+        progress,
+        '',
+        () => new ChecklistProgressModal(this.plugin, item, kind).open(),
+        'tp-progress-action',
+      );
+      action.setAttribute('aria-label', `${label} · ${value}/${steps.length}`);
+      segmentedProgress(
+        action,
+        label,
+        value,
+        steps.length,
+        blockers ? 'tp-blocker-progress' : 'tp-checklist-progress',
+      );
+    }
+    if (progress.childElementCount) return progress;
+    progress.remove();
+    return undefined;
+  }
+  private row(parent: HTMLElement, item: Occurrence, compact = false, today = day()): HTMLElement {
+    const overdue = isOverdue(item, today);
     const row = el(
       parent,
       'div',
-      `tp-task tp-${item.status}${isOverdue(item, day()) ? ' tp-overdue' : ''}${compact ? ' tp-task-compact' : ''}`,
+      `tp-task tp-${item.status}${overdue ? ' tp-overdue' : ''}${compact ? ' tp-task-compact' : ''}`,
     );
+    this.taskTargets.set(row, item);
     row.dataset.path = item.task.path;
     row.dataset.key = item.key;
     row.dataset.status = item.status;
     row.dataset.date = item.date;
     if (item.task.priority !== 'normal') row.classList.add(`tp-${item.task.priority}-priority`);
-    const payment = item.task.kind === 'payment';
-    const completeLabel = payment
-      ? item.status === 'done'
-        ? this.w.removeCharge
-        : item.status === 'failed'
-          ? this.w.returnToPlan
-          : this.w.recordCharge
+    const selecting = this.tab === 'inbox' && this.selectingInbox && !item.recurring;
+    const selected = this.inboxSelection.has(item.task.path);
+    const completeLabel = selecting
+      ? `${this.w.selectTasks} · ${item.task.title}`
       : this.w.complete;
-    const statusLabel = payment
-      ? item.status === 'done'
-        ? this.w.paymentDone
-        : item.status === 'failed'
-          ? this.w.paymentFailed
-          : this.w.pendingPayment
-      : this.w[item.status];
+    const statusLabel = this.w[item.status];
     const check = iconButton(
       row,
-      item.status === 'done' ? 'check' : item.status === 'failed' ? 'x' : 'circle',
+      selecting
+        ? selected
+          ? 'square-check'
+          : 'square'
+        : item.status === 'done'
+          ? 'check'
+          : item.status === 'failed'
+            ? 'x'
+            : 'circle',
       completeLabel,
-      () =>
-        this.perform(() =>
-          this.plugin.service.status(item, isActive(item.status) ? 'done' : 'todo'),
-        ),
+      () => {
+        if (selecting) {
+          if (selected) this.inboxSelection.delete(item.task.path);
+          else this.inboxSelection.add(item.task.path);
+          this.render();
+        } else
+          this.perform(() =>
+            this.plugin.service.status(item, isActive(item.status) ? 'done' : 'todo'),
+          );
+      },
       'tp-check',
     );
     check.setAttribute('role', 'checkbox');
-    check.setAttribute('aria-checked', String(item.status === 'done'));
+    check.setAttribute('aria-checked', String(selecting ? selected : item.status === 'done'));
     const exhausted = item.recurring && !item.key;
     check.disabled = exhausted;
     const body = el(row, 'div', 'tp-task-body');
@@ -1829,6 +1608,7 @@ export class PlannerView extends ItemView {
       details.setAttribute('role', 'img');
       details.setAttribute('aria-label', this.w.description);
     }
+    const progress = this.taskProgress(heading, item);
     if (compact && (item.recurring || (item.task.due && item.task.due === item.date))) {
       const badge = el(heading, 'span', 'tp-calendar-role-icon');
       const label = item.recurring ? this.w.repeat : this.w.deadline;
@@ -1836,6 +1616,14 @@ export class PlannerView extends ItemView {
       badge.setAttribute('role', 'img');
       badge.setAttribute('aria-label', label);
       setIcon(badge, item.recurring ? 'repeat' : 'calendar-clock');
+    }
+    if (compact && heading.childElementCount > 1) {
+      const icons = [...heading.children].filter((node) => node !== title && node !== progress);
+      if (icons.length) {
+        const rail = el(row, 'div', 'tp-calendar-card-rail');
+        check.before(rail);
+        rail.append(check, ...icons);
+      }
     }
     if (compact && !item.recurring && item.task.due && item.task.due === item.date) {
       row.classList.add('tp-calendar-ends');
@@ -1851,55 +1639,88 @@ export class PlannerView extends ItemView {
       item.date === item.task.scheduled
     )
       row.classList.add('tp-calendar-starts');
-    const meta = el(body, 'div', 'tp-task-meta');
-    if (item.task.scheduledTime && !compact)
-      el(meta, 'strong', 'tp-appointment-time', item.task.scheduledTime);
-    const project = this.plugin.repo.project(item.task.project);
-    if (project) el(meta, 'span', 'tp-project-label', this.plugin.projectLabel(project));
-    else if (item.task.project) el(meta, 'span', '', this.w.unresolved);
-    if (project && !compact) title.title += '\n' + this.plugin.projectLabel(project);
-    if (isOverdue(item, day())) el(meta, 'span', 'tp-overdue-label', this.w.overdue);
-    if (!compact && item.date)
-      el(
-        meta,
-        'span',
-        '',
-        this.pretty(item.date) +
-          (item.end && item.end !== item.date ? ' → ' + this.pretty(item.end) : ''),
+    const renderMeta = (parent: HTMLElement) => {
+      const meta = el(parent, 'div', 'tp-task-meta');
+      if (item.task.scheduledTime && !compact)
+        el(meta, 'strong', 'tp-appointment-time', item.task.scheduledTime);
+      const project = this.plugin.repo.project(item.task.project);
+      if (project) el(meta, 'span', 'tp-project-label', this.plugin.projectLabel(project));
+      else if (item.task.project) el(meta, 'span', '', this.w.unresolved);
+      if (project && !compact) title.title += '\n' + this.plugin.projectLabel(project);
+      if (overdue) el(meta, 'span', 'tp-overdue-label', this.w.overdue);
+      if (!compact && item.date)
+        el(
+          meta,
+          'span',
+          '',
+          this.pretty(item.date) +
+            (item.end && item.end !== item.date ? ' → ' + this.pretty(item.end) : ''),
+        );
+      if (item.calendarRole === 'work' && item.task.due && item.date !== item.task.due)
+        el(meta, 'span', 'tp-deadline-label', `${this.w.deadline}: ${this.pretty(item.task.due)}`);
+      this.taskTimes(meta, item, compact);
+      if (item.recurring && (item.task.seriesEnd || !isActive(item.task.status)))
+        el(meta, 'span', '', this.w.stopped);
+      if (!compact) {
+        const until = recurrenceEnd(item.task.recurrence);
+        if (until)
+          el(meta, 'span', 'tp-repeat-end-label', `${this.w.repeatUntil}: ${this.pretty(until)}`);
+      }
+      if (exhausted) el(meta, 'span', '', this.w.noOccurrence);
+      if (!compact) el(meta, 'span', 'tp-workflow-label', statusLabel);
+      if (!meta.hasChildNodes()) meta.remove();
+    };
+    const renderActions = (actionParent: HTMLElement) => {
+      let actionHost = actionParent;
+      if (!compact) {
+        const menu = el(actionParent, 'details', 'tp-row-menu');
+        if (this.tab === 'inbox') menu.classList.add('tp-inbox-menu');
+        const toggle = el(menu, 'summary', 'tp-board-menu-toggle');
+        toggle.setAttribute('aria-label', `${this.w.taskDetails}: ${item.task.title}`);
+        setIcon(toggle, 'ellipsis-vertical');
+        menu.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && menu.open) {
+            event.preventDefault();
+            menu.open = false;
+            toggle.focus();
+          }
+        });
+        actionHost = menu;
+      }
+      const actions = el(actionHost, 'div', 'tp-task-actions');
+      const fail = iconButton(
+        actions,
+        'circle-x',
+        this.w.fail,
+        () =>
+          this.perform(() =>
+            this.plugin.service.status(item, item.status === 'failed' ? 'todo' : 'failed'),
+          ),
+        'tp-fail-button',
       );
-    if (item.calendarRole === 'work' && item.task.due && item.date !== item.task.due)
-      el(meta, 'span', 'tp-deadline-label', `${this.w.deadline}: ${this.pretty(item.task.due)}`);
-    this.taskTimes(meta, item, compact);
-    if (item.recurring)
-      el(
-        meta,
-        'span',
-        '',
-        item.task.seriesEnd || !isActive(item.task.status) ? '↻ ' + this.w.stopped : '↻',
+      fail.disabled = exhausted;
+      if (this.tab !== 'inbox') {
+        const move = iconButton(actions, 'calendar-days', this.w.reschedule, () =>
+          new MoveModal(this.plugin, item).open(),
+        );
+        move.disabled = exhausted;
+      }
+      iconButton(actions, 'file-text', this.w.note, () => this.plugin.openNote(item.task.path));
+      iconButton(
+        actions,
+        'trash-2',
+        this.w.remove,
+        () => new DeleteModal(this.plugin, item).open(),
+        'tp-delete-button',
       );
-    const until = recurrenceEnd(item.task.recurrence);
-    if (until && !compact)
-      el(meta, 'span', 'tp-repeat-end-label', `${this.w.repeatUntil}: ${this.pretty(until)}`);
-    if (exhausted) el(meta, 'span', '', this.w.noOccurrence);
-    if (item.task.kind === 'payment') {
-      const value = expenseValue(item);
-      el(
-        meta,
-        'strong',
-        'tp-payment-amount',
-        value.amount === null
-          ? this.w.unpriced
-          : money(value.amount, value.currency, this.locale()),
-      );
-    }
-    // Compact status lives in the checkbox tooltip/label and color accent.
-    el(meta, 'span', 'tp-workflow-label' + (compact ? ' tp-visually-hidden' : ''), statusLabel);
-    if (compact) check.title = `${statusLabel} · ${completeLabel}`;
-    let actionParent: HTMLElement = row;
+    };
     if (compact) {
+      check.title = `${statusLabel} · ${completeLabel}`;
+      check.setAttribute('aria-description', statusLabel);
+    }
+    if (compact) {
+      if (this.calendarDetailed) renderMeta(body);
       const menu = el(row, 'details', 'tp-card-menu');
-      menu.open = this.calendarDetailed;
-      row.classList.toggle('tp-card-expanded', menu.open);
       const summary = el(menu, 'summary', 'tp-card-menu-toggle');
       summary.title = this.w.taskDetails;
       summary.setAttribute('aria-label', `${this.w.taskDetails}: ${item.task.title}`);
@@ -1907,49 +1728,38 @@ export class PlannerView extends ItemView {
       summary.addEventListener('click', (event) => {
         // Keep the native details state and its styling in the same interaction.
         event.preventDefault();
-        if (!this.calendarDetailed) this.setCardMenu(menu, !menu.open);
+        this.setCardMenu(menu, !menu.open);
       });
       menu.addEventListener('toggle', () => {
         if (menu.isConnected) this.setCardMenu(menu, menu.open);
       });
       menu.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && !this.calendarDetailed) {
+        if (event.key === 'Escape') {
           event.preventDefault();
           this.setCardMenu(menu, false);
           summary.focus();
         }
       });
-      menu.appendChild(meta);
-      actionParent = menu;
+      this.cardDetails.set(menu, () => {
+        if (!this.calendarDetailed) renderMeta(menu);
+        renderActions(menu);
+      });
+    } else {
+      const controls = el(row, 'div', 'tp-row-controls');
+      if (this.tab === 'inbox') {
+        if (progress) controls.append(progress);
+        const plan = iconButton(
+          controls,
+          'calendar-plus',
+          this.w.planTask,
+          () => new MoveModal(this.plugin, item, true).open(),
+          'tp-plan-task',
+        );
+        plan.setAttribute('aria-label', `${this.w.planTask}: ${item.task.title}`);
+      }
+      renderMeta(body);
+      renderActions(controls);
     }
-    const actions = el(actionParent, 'div', 'tp-task-actions');
-    const fail = iconButton(
-      actions,
-      'circle-x',
-      payment
-        ? item.status === 'failed'
-          ? this.w.returnToPlan
-          : this.w.markPaymentFailed
-        : this.w.fail,
-      () =>
-        this.perform(() =>
-          this.plugin.service.status(item, item.status === 'failed' ? 'todo' : 'failed'),
-        ),
-      'tp-fail-button',
-    );
-    fail.disabled = exhausted;
-    const move = iconButton(actions, 'calendar-days', this.w.reschedule, () =>
-      new MoveModal(this.plugin, item).open(),
-    );
-    move.disabled = exhausted;
-    iconButton(actions, 'file-text', this.w.note, () => this.plugin.openNote(item.task.path));
-    iconButton(
-      actions,
-      'trash-2',
-      this.w.remove,
-      () => new DeleteModal(this.plugin, item).open(),
-      'tp-delete-button',
-    );
     row.draggable = !exhausted;
     row.addEventListener('dragstart', (e) => {
       this.drag = { item, source: row };
@@ -1981,156 +1791,53 @@ export class PlannerView extends ItemView {
       .querySelectorAll('.tp-drop-target')
       .forEach((n) => n.classList.remove('tp-drop-target'));
   }
-  private calendarLoadMeter(
-    parent: HTMLElement,
-    load: ReturnType<typeof dayLoad>,
-    cls = 'tp-day-meter',
-  ): void {
-    const meter = el(parent, 'div', cls);
-    meter.classList.toggle('tp-load-over', load.over);
-    meter.setAttribute('role', 'meter');
-    meter.setAttribute('aria-label', this.w.workload);
-    meter.setAttribute('aria-valuemin', '0');
-    meter.setAttribute('aria-valuemax', String(Math.max(1, load.capacity)));
-    meter.setAttribute('aria-valuenow', String(Math.min(load.minutes, Math.max(1, load.capacity))));
-    meter.setAttribute(
-      'aria-valuetext',
-      `${this.duration(load.minutes)} / ${this.duration(load.capacity)}`,
-    );
-    meter.style.setProperty(
-      '--tp-load-fill',
-      `${Math.min(100, load.capacity ? (load.minutes / load.capacity) * 100 : 100)}%`,
-    );
-  }
-  private calendarDayLoad(
-    parent: HTMLElement,
-    date: string,
-    load: ReturnType<typeof dayLoad>,
-  ): void {
-    const host = el(parent, 'div', 'tp-day-load');
-    host.classList.toggle('tp-load-over', load.over);
-    const toggle = button(
-      host,
-      load.minutes ? this.duration(load.minutes) : '—',
-      () => {
-        if (pinned && !info.hidden) close();
-        else {
-          pinned = true;
-          open();
-        }
-      },
-      'tp-day-duration',
-    );
-    const info = el(host, 'div', 'tp-day-load-popup');
-    info.id = `${this.navLabelId}-load-${++this.dayLoadSequence}`;
-    info.hidden = true;
-    info.setAttribute('popover', 'manual');
-    info.setAttribute('role', 'note');
-    toggle.setAttribute('aria-controls', info.id);
-    toggle.setAttribute('aria-expanded', 'false');
-    toggle.setAttribute(
+  private calendarExpense(parent: HTMLElement, entry: Expense, paid: boolean): HTMLButtonElement {
+    const card = button(parent, '', () => this.editExpense(entry), 'tp-calendar-expense');
+    const icon = el(card, 'span', 'tp-calendar-expense-icon');
+    setIcon(icon, paid ? 'wallet' : 'calendar-clock');
+    icon.setAttribute('aria-hidden', 'true');
+    el(card, 'span', 'tp-calendar-expense-title', entry.task.title);
+    const amount =
+      entry.amount === null ? this.w.unpriced : money(entry.amount, entry.currency, this.locale());
+    el(card, 'strong', 'tp-calendar-expense-amount', entry.amount === null ? '—' : amount);
+    card.setAttribute(
       'aria-label',
-      `${this.pretty(date)} · ${this.w.workloadPlanned}: ${this.duration(load.minutes)}`,
+      `${paid ? this.w.paymentDone : this.w.pendingPayment} · ${entry.task.title} · ${amount}`,
     );
-    const description = [
-      `${this.w.workloadPlanned}: ${this.duration(load.minutes)}`,
-      `${this.w.workloadAvailable}: ${this.duration(load.capacity)}`,
-      `${this.w.unestimated}: ${load.unestimated}`,
-    ];
-    toggle.title = description.join(' · ');
-    el(info, 'div', '', description[0]);
-    el(info, 'div', 'tp-day-capacity', description[1]);
-    const unknown = el(info, 'div', 'tp-day-unestimated', description[2]);
-    unknown.setAttribute('aria-label', description[2]!);
-    if (load.minutes) this.calendarLoadMeter(info, load);
-    let pinned = false;
-    const close = () => {
-      if (info.hidePopover && !info.hidden) {
-        try {
-          info.hidePopover();
-        } catch {
-          /* A detached view is already closed. */
-        }
-      }
-      info.hidden = true;
-      pinned = false;
-      toggle.setAttribute('aria-expanded', 'false');
-      if (this.dayLoadDismiss === close) this.dayLoadDismiss = undefined;
-    };
-    const open = () => {
-      if (!info.hidden) return;
-      this.closeDayLoad();
-      this.dayLoadDismiss = close;
-      info.hidden = false;
-      toggle.setAttribute('aria-expanded', 'true');
-      if (!info.showPopover) {
-        info.removeAttribute('popover');
-        info.classList.add('tp-load-inline');
-        return;
-      }
-      info.showPopover();
-      const win = host.ownerDocument.defaultView!;
-      const frame = this.contentEl.getBoundingClientRect();
-      const left = Math.max(8, frame.left + 8),
-        right = Math.min(win.innerWidth - 8, frame.right - 8);
-      const width = Math.min(240, Math.max(1, right - left));
-      info.style.setProperty('--tp-load-width', `${width}px`);
-      const anchor = toggle.getBoundingClientRect(),
-        height = info.getBoundingClientRect().height;
-      const top =
-        anchor.bottom + height + 6 <= win.innerHeight - 8
-          ? anchor.bottom + 6
-          : anchor.top - height - 6;
-      info.style.setProperty(
-        '--tp-load-left',
-        `${Math.max(left, Math.min(anchor.right - width, right - width))}px`,
-      );
-      info.style.setProperty(
-        '--tp-load-top',
-        `${Math.max(8, Math.min(top, win.innerHeight - height - 8))}px`,
-      );
-    };
-    host.addEventListener('pointerenter', (e) => {
-      if (e.pointerType === 'mouse') open();
-    });
-    host.addEventListener('pointerleave', () => {
-      if (!pinned) close();
-    });
-    host.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        close();
-        toggle.focus({ preventScroll: true });
-      }
-    });
-    info.addEventListener('toggle', (e) => {
-      if (e.newState === 'closed' && !info.hidden) close();
-    });
+    return card;
   }
-  private calendar(tasks: Task[], subscriptions: Task[]): void {
+  private calendar(tasks: Task[], financialRecords: Task[]): void {
     this.main.classList.add('tp-has-calendar');
     const pageContent = this.main.closest('.tp-content');
     pageContent?.classList.toggle('tp-calendar-mode-day', this.calendarView === 'day');
     const surface = el(this.main, 'section', 'tp-calendar-surface');
     surface.classList.toggle('tp-calendar-mode-day', this.calendarView === 'day');
     const toolbar = el(surface, 'div', 'tp-calendar-toolbar');
-    el(toolbar, 'span', 'tp-calendar-caption', this.w.calendar);
+    const shiftFocus = (amount: number) =>
+      this.calendarView === 'month'
+        ? shiftMonth(this.month, amount)
+        : addDays(
+            this.calendarFocus,
+            amount *
+              (this.calendarView === 'two-weeks'
+                ? 14
+                : ['week', 'agenda'].includes(this.calendarView)
+                  ? 7
+                  : 1),
+          );
     const change = (amount: number) => {
-      if (this.calendarView === 'month') {
-        this.month = shiftMonth(this.month, amount);
-        this.calendarFocus = this.month;
-      } else {
-        this.calendarFocus = addDays(
-          this.calendarFocus,
-          amount * (this.calendarView === 'week' ? 7 : 1),
-        );
-        this.month = this.calendarFocus.slice(0, 7) + '-01';
-      }
+      const focus = shiftFocus(amount);
+      if (!dateKey(focus)) return;
+      this.calendarFocus = focus;
+      this.month = focus.slice(0, 7) + '-01';
       this.render();
     };
     const navigation = el(toolbar, 'div', 'tp-calendar-navigation');
     const previous = iconButton(navigation, 'chevron-left', this.w.previous, () => change(-1));
+    previous.disabled = !dateKey(shiftFocus(-1));
     const dates = calendarDays(this.calendarView, this.calendarFocus, this.month);
-    const loads = dayLoads(tasks, dates, this.plugin.settings.dailyCapacityMinutes ?? 480);
+    const from = dates[0]!,
+      to = dates.at(-1)!;
     const title =
       this.calendarView === 'month'
         ? new Intl.DateTimeFormat(this.locale(), {
@@ -2165,6 +1872,7 @@ export class PlannerView extends ItemView {
     jump.setAttribute('aria-label', `${this.w.goToDate} · ${title}`);
     jump.title = this.w.goToDate;
     const next = iconButton(navigation, 'chevron-right', this.w.next, () => change(1));
+    next.disabled = !dateKey(shiftFocus(1));
     const current = button(
       toolbar,
       this.calendarView === 'month' ? this.w.thisMonth : this.w.currentPeriod,
@@ -2182,11 +1890,17 @@ export class PlannerView extends ItemView {
     for (const [view, label] of [
       ['day', this.w.calendarDay],
       ['week', this.w.calendarWeek],
+      ['two-weeks', this.w.calendarTwoWeeks],
       ['month', this.w.calendarMonth],
+      ['agenda', this.w.agendaView],
     ] as const) {
       const b = button(views, label, () => {
         if (this.calendarFocus.slice(0, 7) !== this.month.slice(0, 7))
           this.calendarFocus = this.month;
+        if (view === 'two-weeks') {
+          this.calendarFocus = day();
+          this.month = this.calendarFocus.slice(0, 7) + '-01';
+        }
         this.calendarView = view;
         this.render();
         this.main
@@ -2211,7 +1925,10 @@ export class PlannerView extends ItemView {
     display.setAttribute('aria-expanded', String(this.calendarDisplayOpen));
     display.classList.toggle(
       'tp-display-filtered',
-      this.hideCalendarDone || this.hideCalendarFailed || this.hideCalendarRecurring,
+      this.hideCalendarDone ||
+        this.hideCalendarFailed ||
+        this.hideCalendarRecurring ||
+        this.showCalendarPayments,
     );
     const panel = el(controls, 'div', 'tp-calendar-display-panel');
     panel.id = `${this.navLabelId}-display`;
@@ -2275,6 +1992,15 @@ export class PlannerView extends ItemView {
         this.hideCalendarRecurring = !show;
       },
     );
+    option(
+      visibility,
+      this.w.calendarPayments,
+      this.showCalendarPayments,
+      'data-calendar-payments',
+      (show) => {
+        this.showCalendarPayments = show;
+      },
+    );
     const appearance = el(panel, 'section', 'tp-calendar-appearance');
     appearance.setAttribute('aria-label', this.w.calendarCards);
     el(appearance, 'h3', '', this.w.calendarCards);
@@ -2313,13 +2039,6 @@ export class PlannerView extends ItemView {
       });
       target.addEventListener('dragleave', () => this.cancelMonth());
     }
-    this.workloadPanel(
-      tasks,
-      dates.filter(
-        (d) => this.calendarView !== 'month' || d.slice(0, 7) === this.month.slice(0, 7),
-      ),
-      loads,
-    );
     const grouped = new Map(dates.map((d) => [d, [] as Occurrence[]]));
     const continuations = new Map(dates.map((date) => [date, [] as Task[]]));
     for (const task of tasks) {
@@ -2327,50 +2046,78 @@ export class PlannerView extends ItemView {
       if (this.hideCalendarFailed && task.status === 'failed') continue;
       for (const date of calendarContinuations(task, dates)) continuations.get(date)!.push(task);
     }
-    for (const task of tasks.filter((t) => !this.hideCalendarRecurring || !t.recurrence))
-      for (const item of calendarItems(task, dates[0]!, dates.at(-1)!)) {
+    for (const task of tasks) {
+      if (this.hideCalendarRecurring && task.recurrence) continue;
+      for (const item of calendarItems(task, from, to)) {
         if (this.hideCalendarDone && item.status === 'done') continue;
         if (this.hideCalendarFailed && item.status === 'failed') continue;
         grouped.get(item.date)?.push(item);
       }
+    }
+    const expenses = new Map(
+      dates.map((date) => [date, [] as { entry: Expense; paid: boolean }[]]),
+    );
+    for (const entry of actualExpenses(financialRecords))
+      expenses.get(entry.date)?.push({ entry, paid: true });
+    for (const entry of plannedExpenses(financialRecords, from, to))
+      expenses.get(entry.date)?.push({ entry, paid: false });
+    if (this.calendarView === 'agenda') {
+      const agenda = el(surface, 'div', 'tp-calendar-agenda');
+      const projects = this.plugin.repo
+        .snapshot()
+        .projects.filter(
+          (project) =>
+            project.due >= from &&
+            project.due <= to &&
+            (!this.project || this.project === project.path) &&
+            (!this.area || this.area === project.area) &&
+            (!this.query.trim() ||
+              this.plugin
+                .projectLabel(project)
+                .toLocaleLowerCase()
+                .includes(this.query.trim().toLocaleLowerCase())),
+        );
+      for (const date of dates) {
+        const items = sortItems(grouped.get(date)!, true);
+        const deadlines = projects.filter((project) => project.due === date);
+        const payments = expenses.get(date)!;
+        if (!items.length && !deadlines.length && !payments.length) continue;
+        const row = el(agenda, 'div', 'tp-agenda-group');
+        row.dataset.day = date;
+        this.section(this.pretty(date), items, 'agenda:' + date, false, row);
+        if (!items.length) el(row, 'h2', '', this.pretty(date));
+        for (const project of deadlines)
+          button(
+            row,
+            project.title,
+            () => new EntityModal(this.plugin, 'project', project).open(),
+            'tp-calendar-project',
+          );
+        for (const payment of payments) this.calendarExpense(row, payment.entry, payment.paid);
+      }
+      if (!agenda.childElementCount) this.empty(agenda);
+      this.main.appendChild(surface);
+      return;
+    }
     const grid = el(this.main, 'div', `tp-calendar-grid tp-calendar-${this.calendarView}-view`);
     grid.classList.toggle('tp-calendar-detailed', this.calendarDetailed);
-    const laneTasks = tasks.filter(
-      (task) =>
-        !(this.hideCalendarDone && task.status === 'done') &&
-        !(this.hideCalendarFailed && task.status === 'failed'),
-    );
-    const weeks = this.calendarView === 'day' ? [] : calendarLanes(laneTasks, dates);
-    const rangeBounds = new Map(laneTasks.map((task) => [task.path, task]));
-    const aligned =
-      this.calendarView !== 'day' &&
-      !this.contentEl.classList.contains('tp-agenda') &&
-      (this.contentEl.ownerDocument.defaultView?.CSS?.supports('grid-template-rows', 'subgrid') ??
-        true);
-    grid.classList.toggle('tp-calendar-aligned', aligned);
-    if (aligned)
-      grid.style.setProperty(
-        '--tp-range-rows',
-        'auto ' +
-          weeks
-            .map((week) => `auto ${week.count ? `repeat(${week.count}, auto) ` : ''}auto`)
-            .join(' '),
-      );
-    let weekTrack = 2;
     // Keep period navigation and its grid in one outlined calendar surface.
     surface.appendChild(grid);
     this.main.appendChild(surface);
     grid.setAttribute('role', 'group');
     grid.setAttribute('aria-label', this.w.calendar);
-    for (let i = 0; i < (this.calendarView === 'day' ? 0 : 7); i++)
-      el(
-        grid,
-        'div',
-        'tp-weekday',
-        new Intl.DateTimeFormat(this.locale(), { weekday: 'short', timeZone: 'UTC' }).format(
-          utc(this.calendarView === 'day' ? this.calendarFocus : addDays('2026-09-28', i)),
-        ),
-      );
+    const locale = this.locale();
+    if (this.calendarView !== 'day') {
+      const weekday = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
+      for (let index = 0; index < 7; index++)
+        el(grid, 'div', 'tp-weekday', weekday.format(utc(addDays(from, index))));
+    }
+    const dayLabel = new Intl.DateTimeFormat(locale, {
+      weekday: this.calendarView === 'day' ? 'long' : 'short',
+      day: 'numeric',
+      month: 'long',
+      timeZone: 'UTC',
+    });
     const projects = this.plugin.repo
       .snapshot()
       .projects.filter(
@@ -2384,15 +2131,36 @@ export class PlannerView extends ItemView {
               .toLocaleLowerCase()
               .includes(this.query.toLocaleLowerCase())),
       );
-    const currentWeek = calendarPeriod(day(), 7);
+    const dayPlans = dates.map((date) => {
+      const items = sortItems(grouped.get(date)!, true).sort(
+        (a, b) => calendarRank(a.status) - calendarRank(b.status),
+      );
+      const key = 'calendar-day:' + date;
+      const limit = this.limits.get(key) ?? CALENDAR_DAY_BATCH_SIZE;
+      let total = 0;
+      const take = <T>(entries: T[]): T[] => {
+        const visible = entries.slice(0, Math.max(0, limit - total));
+        total += entries.length;
+        return visible;
+      };
+      const goals = take(projects.filter((project) => project.due === date));
+      const work = take(items.filter((item) => item.calendarRole !== 'deadline'));
+      const ranges = take(continuations.get(date)!);
+      const deadlines = take(items.filter((item) => item.calendarRole === 'deadline'));
+      const payments = take(expenses.get(date)!);
+      return { key, limit, total, goals, work, ranges, deadlines, payments };
+    });
+    const today = day();
+    const currentWeek = calendarPeriod(today, 7);
     for (const [dateIndex, date] of dates.entries()) {
+      const parsedDate = utc(date);
       const cell = el(
         grid,
         'div',
         'tp-day' +
           (date.slice(0, 7) !== this.month.slice(0, 7) ? ' tp-outside' : '') +
-          ([0, 6].includes(utc(date).getUTCDay()) ? ' tp-day-weekend' : '') +
-          (date === day() ? ' tp-day-today' : ''),
+          ([0, 6].includes(parsedDate.getUTCDay()) ? ' tp-day-weekend' : '') +
+          (date === today ? ' tp-day-today' : ''),
       );
       cell.dataset.day = date;
       cell.classList.toggle(
@@ -2402,25 +2170,10 @@ export class PlannerView extends ItemView {
       cell.classList.toggle('tp-week-boundary', dateIndex >= 7);
       cell.setAttribute('role', 'group');
       cell.setAttribute('aria-label', date);
-      const week = weeks[Math.floor(dateIndex / 7)];
-      if (aligned && week) {
-        if (dateIndex > 0 && dateIndex % 7 === 0)
-          weekTrack += weeks[Math.floor(dateIndex / 7) - 1]!.count + 2;
-        cell.style.setProperty('--tp-day-track', `${weekTrack} / span ${week.count + 2}`);
-        cell.style.setProperty('--tp-day-column', String((dateIndex % 7) + 1));
-      }
       const dayHeading = el(cell, 'div', 'tp-day-heading');
-      this.calendarLoadMeter(dayHeading, loads.get(date)!, 'tp-day-load-bar');
       const dateButton = button(
         dayHeading,
-        this.calendarView === 'day'
-          ? new Intl.DateTimeFormat(this.locale(), {
-              weekday: 'long',
-              day: 'numeric',
-              month: 'long',
-              timeZone: 'UTC',
-            }).format(utc(date))
-          : String(Number(date.slice(8))),
+        this.calendarView === 'day' ? dayLabel.format(parsedDate) : String(Number(date.slice(8))),
         () =>
           new TaskModal(this.plugin, undefined, { scheduled: date, project: this.project }).open(),
         'tp-day-number',
@@ -2429,39 +2182,37 @@ export class PlannerView extends ItemView {
         const number = dateButton.textContent || '';
         dateButton.replaceChildren();
         el(dateButton, 'span', 'tp-date-number', number);
-        el(
-          dateButton,
-          'span',
-          'tp-agenda-date',
-          new Intl.DateTimeFormat(this.locale(), {
-            weekday: 'short',
-            day: 'numeric',
-            month: 'long',
-            timeZone: 'UTC',
-          }).format(utc(date)),
-        );
+        el(dateButton, 'span', 'tp-agenda-date', dayLabel.format(parsedDate));
       }
-      if (date === day()) dateButton.setAttribute('aria-current', 'date');
+      if (date === today) dateButton.setAttribute('aria-current', 'date');
       dateButton.title = this.w.add + ' · ' + date;
       dateButton.setAttribute('aria-label', dateButton.title);
-      const load = loads.get(date)!;
-      if (this.calendarView !== 'day' && (load.minutes || load.unestimated))
-        this.calendarDayLoad(dayHeading, date, load);
-      const deadlines = projects.filter((p) => p.due === date);
-      for (const project of deadlines)
-        button(
-          cell,
-          project.title,
-          () => new EntityModal(this.plugin, 'project', project).open(),
-          'tp-calendar-project',
+      const plan = dayPlans[dateIndex]!;
+      let rendered = 0;
+      const entry = (node: HTMLElement): void => {
+        if (
+          plan.limit > CALENDAR_DAY_BATCH_SIZE &&
+          rendered === plan.limit - CALENDAR_DAY_BATCH_SIZE
+        )
+          node.dataset.calendarRevealed = 'true';
+        rendered++;
+      };
+      for (const project of plan.goals)
+        entry(
+          button(
+            cell,
+            project.title,
+            () => new EntityModal(this.plugin, 'project', project).open(),
+            'tp-calendar-project',
+          ),
         );
-      const rank = (status: Status) => (status === 'done' ? 0 : status === 'failed' ? 1 : 2);
-      const items = sortItems(grouped.get(date)!, true).sort(
-        (a, b) => rank(a.status) - rank(b.status),
-      );
-      for (const item of items.filter((i) => i.calendarRole !== 'deadline'))
-        this.row(cell, item, true);
-      for (const task of continuations.get(date)!) {
+      for (const item of plan.work) {
+        const card = this.row(cell, item, true, today);
+        if (!item.recurring && item.task.scheduled && item.task.due > item.task.scheduled)
+          card.dataset.calendarRange = 'true';
+        entry(card);
+      }
+      for (const task of plan.ranges) {
         const mark = button(
           cell,
           '',
@@ -2471,6 +2222,7 @@ export class PlannerView extends ItemView {
         mark.dataset.path = task.path;
         mark.dataset.status = task.status;
         mark.dataset.date = date;
+        mark.dataset.calendarRange = 'true';
         const continuation = el(mark, 'span', 'tp-continuation-symbol');
         setIcon(continuation, 'move-right');
         continuation.setAttribute('aria-hidden', 'true');
@@ -2484,15 +2236,7 @@ export class PlannerView extends ItemView {
         }
         mark.title = `${task.scheduledTime ? task.scheduledTime + ' · ' : ''}${task.title} · ${this.w.continues} · ${this.w[task.status]} · ${this.pretty(task.scheduled)} → ${this.pretty(task.due)}`;
         mark.setAttribute('aria-label', mark.title);
-      }
-      const payments = subscriptions
-        .filter((t) => paymentOn(t, date))
-        .sort((a, b) => a.title.localeCompare(b.title) || a.path.localeCompare(b.path));
-      if (payments.length) {
-        const billing = el(cell, 'section', 'tp-calendar-billing');
-        billing.setAttribute('aria-label', this.w.subscriptions);
-        el(billing, 'h3', '', this.w.subscriptions);
-        for (const t of payments) this.calendarPayment(billing, t, date);
+        entry(mark);
       }
       cell.addEventListener('dragover', (e) => {
         if (this.drag) {
@@ -2505,7 +2249,9 @@ export class PlannerView extends ItemView {
           }
           const label =
             this.drag.item.calendarRole === 'deadline' ? this.w.deadline : this.w.reschedule;
-          this.dragPreview.textContent = `${label} · ${this.pretty(date)}`;
+          const previewText = `${label} · ${this.pretty(date)}`;
+          if (this.dragPreview.textContent !== previewText)
+            this.dragPreview.textContent = previewText;
           const win = this.contentEl.ownerDocument.defaultView!;
           const box = this.dragPreview.getBoundingClientRect();
           this.dragPreview.setCssStyles({
@@ -2528,86 +2274,64 @@ export class PlannerView extends ItemView {
         this.endDrag();
         if (item) this.perform(() => this.plugin.service.move(item, date));
       });
-      const longTasks = items.filter((i) => i.calendarRole === 'deadline');
-      for (const item of longTasks) {
-        const row = this.row(cell, item, true);
-        row.classList.add('tp-calendar-long-task', 'tp-calendar-deadline');
-        row.classList.toggle('tp-calendar-long-first', item === longTasks[0]);
+      for (const item of plan.deadlines) {
+        const row = this.row(cell, item, true, today);
+        row.classList.add('tp-calendar-deadline');
+        row.dataset.calendarRange = 'true';
         row.dataset.from = item.date;
         row.dataset.to = item.end;
         const range = `${this.w.deadline}: ${this.pretty(item.task.due)}`;
         row.title = `${item.task.title} · ${range}`;
         row.querySelector<HTMLElement>('.tp-task-title')!.title = row.title;
-        el(row.querySelector<HTMLElement>('.tp-task-meta')!, 'span', 'tp-range-dates', range);
+        entry(row);
       }
-      const rangeEntries = [
-        ...cell.querySelectorAll<HTMLElement>(
-          ':scope > .tp-task, :scope > .tp-calendar-continuation',
-        ),
-      ].filter((entry) => {
-        const task = rangeBounds.get(entry.dataset.path || '');
-        return task && week?.lanes.has(task.path) && date >= task.scheduled && date <= task.due;
-      });
-      for (const entry of rangeEntries) entry.dataset.calendarRange = 'true';
-      if (aligned && week) {
-        const body = el(cell, 'div', 'tp-day-content');
-        for (const child of [...cell.children]) {
-          if (child === dayHeading || child === body) continue;
-          if (rangeEntries.includes(child as HTMLElement)) {
-            const entry = child as HTMLElement;
-            entry.classList.add('tp-lane-entry');
-            entry.style.setProperty(
-              '--tp-lane-row',
-              String(week.lanes.get(entry.dataset.path!)! + 2),
-            );
-          } else body.appendChild(child);
-        }
-        rangeEntries.sort(
-          (a, b) => week.lanes.get(a.dataset.path!)! - week.lanes.get(b.dataset.path!)!,
+      for (const payment of plan.payments)
+        entry(this.calendarExpense(cell, payment.entry, payment.paid));
+      const overview = this.calendarOverview && this.calendarView === 'month';
+      if (overview) {
+        const entries = cell.querySelectorAll<HTMLElement>(
+          '.tp-task, .tp-calendar-continuation, .tp-calendar-project, .tp-calendar-expense',
         );
-        for (const entry of rangeEntries) cell.insertBefore(entry, body);
+        for (const hidden of [...entries].slice(3)) hidden.classList.add('tp-overview-hidden');
       }
-      if (this.calendarOverview && this.calendarView === 'month') {
-        const entries = [
-          ...cell.querySelectorAll<HTMLElement>(
-            '.tp-task, .tp-calendar-continuation, .tp-calendar-project, .tp-calendar-payment',
-          ),
-        ];
-        const hidden = entries.slice(3);
-        for (const entry of hidden) entry.classList.add('tp-overview-hidden');
-        const billing = cell.querySelector<HTMLElement>('.tp-calendar-billing');
-        if (billing && !billing.querySelector('.tp-calendar-payment:not(.tp-overview-hidden)'))
-          billing.classList.add('tp-overview-hidden');
-        if (hidden.length) {
-          const more = button(
-            cell.querySelector<HTMLElement>('.tp-day-content') || cell,
-            `${this.w.showMore} · ${hidden.length}`,
-            () => {
+      const remaining = plan.total - (overview ? 3 : plan.limit);
+      if (remaining > 0) {
+        const more = button(
+          cell,
+          `${this.w.showMore} · ${remaining}`,
+          () => {
+            if (overview) {
               this.calendarFocus = date;
               this.calendarView = 'day';
               this.render();
               this.main
                 .querySelector<HTMLElement>('[data-calendar-view=day]')
                 ?.focus({ preventScroll: true });
-            },
-            'tp-calendar-more',
-          );
-          more.dataset.calendarMore = date;
-          more.setAttribute(
-            'aria-label',
-            `${this.pretty(date)} · ${this.w.showMore} · ${hidden.length}`,
-          );
-        }
+            } else {
+              this.limits.set(plan.key, plan.limit + CALENDAR_DAY_BATCH_SIZE);
+              this.render();
+              const revealed = this.main.querySelector<HTMLElement>(
+                `[data-day="${date}"] [data-calendar-revealed]`,
+              );
+              const target = revealed?.matches('button')
+                ? revealed
+                : revealed?.querySelector<HTMLElement>('.tp-task-title');
+              target?.focus();
+            }
+          },
+          'tp-calendar-more',
+        );
+        more.dataset.calendarMore = date;
+        more.setAttribute('aria-label', `${this.pretty(date)} · ${this.w.showMore} · ${remaining}`);
       }
-      cell.classList.toggle(
-        'tp-day-empty',
-        !load.minutes &&
-          !load.unestimated &&
-          !cell.querySelector(
-            '.tp-task, .tp-calendar-continuation, .tp-calendar-project, .tp-calendar-payment',
-          ),
-      );
+      cell.classList.toggle('tp-day-empty', !plan.total);
     }
+    if (
+      this.calendarView !== 'day' &&
+      !this.contentEl.classList.contains('tp-agenda') &&
+      this.contentEl.ownerDocument.defaultView?.CSS?.supports('grid-template-rows', 'subgrid')
+    )
+      this.alignCalendarWeeks(grid);
     const linked = new Map<string, HTMLElement[]>();
     for (const entry of grid.querySelectorAll<HTMLElement>('[data-calendar-range]')) {
       const group = linked.get(entry.dataset.path!) || [];
@@ -2628,27 +2352,47 @@ export class PlannerView extends ItemView {
     grid.addEventListener('focusin', (event) => highlight(event.target));
     grid.addEventListener('focusout', (event) => highlight(event.relatedTarget));
   }
-  private calendarPayment(parent: HTMLElement, task: Task, date: string): void {
-    const payment = button(
-      parent,
-      '',
-      () => new SubscriptionModal(this.plugin, task).open(),
-      'tp-calendar-payment',
-    );
-    payment.dataset.path = task.path;
-    el(payment, 'span', 'tp-payment-title', task.title);
-    const amount =
-      task.amount === null
-        ? this.w.unpriced
-        : new Intl.NumberFormat(this.locale(), {
-            style: 'currency',
-            currency: task.currency,
-            currencyDisplay: 'code',
-            maximumFractionDigits: 2,
-          }).format(task.amount);
-    el(payment, 'strong', '', amount);
-    payment.title = `${task.title} · ${amount} · ${this.pretty(date)}`;
-    payment.setAttribute('aria-label', payment.title);
+  private alignCalendarWeeks(grid: HTMLElement): void {
+    const days = [...grid.querySelectorAll<HTMLElement>(':scope > .tp-day')];
+    for (let first = 0; first < days.length; first += 7) {
+      const week = days.slice(first, first + 7);
+      const candidates = week.map((cell) => {
+        const entries = new Map<string, HTMLElement>();
+        for (const node of cell.querySelectorAll<HTMLElement>(
+          ':scope > :is([data-calendar-range], .tp-task[data-key]:not([data-key=""])):not(.tp-overview-hidden)',
+        )) {
+          const path = node.dataset.path!;
+          if (!entries.has(path)) entries.set(path, node);
+        }
+        return entries;
+      });
+      const lanes = calendarLanes(candidates.map((entries) => new Set(entries.keys())));
+      if (!lanes.size) continue;
+      const count = Math.max(...lanes.values()) + 1;
+      const tracks = el(grid, 'div', 'tp-calendar-week');
+      week[0]!.before(tracks);
+      tracks.style.setProperty('--tp-week-rows', `auto repeat(${count}, max-content)`);
+      for (const [index, cell] of week.entries()) {
+        tracks.append(cell);
+        const heading = cell.firstElementChild!;
+        const placed = new Map<HTMLElement, number>();
+        for (const [path, node] of candidates[index]!) {
+          const lane = lanes.get(path);
+          if (lane !== undefined) placed.set(node, lane + 2);
+        }
+        const unaligned = [...cell.children].filter(
+          (node) => node !== heading && !placed.has(node as HTMLElement),
+        );
+        const body = el(cell, 'div', 'tp-calendar-day-content');
+        body.style.setProperty('--tp-day-content-row', String(Math.max(1, ...placed.values()) + 1));
+        body.append(...unaligned);
+        for (const [node, row] of [...placed].sort((a, b) => a[1] - b[1])) {
+          node.classList.add('tp-calendar-lane');
+          node.style.setProperty('--tp-calendar-lane-row', String(row));
+          body.before(node);
+        }
+      }
+    }
   }
   private projects(tasks: Task[]): void {
     const snap = this.plugin.repo.snapshot();
@@ -2678,7 +2422,7 @@ export class PlannerView extends ItemView {
       g.push(project);
       groups.set(project.area, g);
     }
-    const areaNames = new Map(snap.areas.map((a) => [a.path, a.title]));
+    const areas = new Map(snap.areas.map((area) => [area.path, area]));
     for (const area of snap.areas) {
       if (
         (!this.area || area.path === this.area) &&
@@ -2688,11 +2432,40 @@ export class PlannerView extends ItemView {
       )
         groups.set(area.path, []);
     }
+    let areaIndex = 0;
     for (const [area, projects] of groups) {
       const areaSection = el(this.main, 'section', 'tp-area');
-      const heading = el(areaSection, 'div', 'tp-section-heading');
-      el(heading, 'h2', '', areaNames.get(area) || this.w.noArea);
-      const entity = snap.areas.find((a) => a.path === area);
+      const heading = el(areaSection, 'div', 'tp-section-heading tp-area-heading');
+      const title = el(heading, 'h2');
+      const entity = areas.get(area);
+      const label = entity?.title || this.w.noArea;
+      const goals = el(areaSection, 'div', 'tp-area-goals');
+      goals.id = `${this.navLabelId}-goals-${++areaIndex}`;
+      if (projects.length) {
+        const toggle = button(
+          title,
+          '',
+          () => {
+            const open = goals.hidden;
+            goals.hidden = !open;
+            toggle.setAttribute('aria-expanded', String(open));
+            if (open) this.closedAreas.delete(area);
+            else this.closedAreas.add(area);
+          },
+          'tp-area-toggle',
+        );
+        const chevron = el(toggle, 'span', 'tp-tree-chevron');
+        chevron.setAttribute('aria-hidden', 'true');
+        setIcon(chevron, 'chevron-right');
+        el(toggle, 'span', '', label);
+        goals.hidden = this.closedAreas.has(area);
+        toggle.setAttribute('aria-expanded', String(!goals.hidden));
+        toggle.setAttribute('aria-controls', goals.id);
+      } else {
+        title.classList.add('tp-area-empty-title');
+        title.textContent = label;
+        goals.hidden = true;
+      }
       if (entity) {
         iconButton(heading, 'pencil', this.w.editEntity, () =>
           new EntityModal(this.plugin, 'area', entity).open(),
@@ -2705,26 +2478,39 @@ export class PlannerView extends ItemView {
           'tp-delete-area',
         );
       }
-      if (!projects.length) el(areaSection, 'p', 'tp-muted', this.w.addProject);
-      const sorted = projects.sort((a, b) => a.title.localeCompare(b.title));
+      const sorted = projects.sort(
+        (a, b) => inProgressFirst(a.status, b.status) || a.title.localeCompare(b.title),
+      );
       const groupKey = 'area:' + area;
       const groupLimit = this.limits.get(groupKey) || 30;
       for (const project of sorted.slice(0, groupLimit)) {
         const own = byProject.get(project.path) || [];
-        const finite = own.filter((t) => !isSeries(t) && t.kind !== 'payment');
-        const done = finite.filter((t) => t.status === 'done').length;
-        const failed = finite.filter((t) => t.status === 'failed').length;
-        const card = el(areaSection, 'details', 'tp-project');
+        const failed = own.filter((t) => t.status === 'failed').length;
+        const card = el(goals, 'details', 'tp-project');
         card.dataset.path = project.path;
         card.open = this.projectOpen.get(project.path) ?? this.project === project.path;
         const summary = el(card, 'summary', 'tp-project-summary');
-        el(summary, 'strong', '', project.title);
-        el(
-          summary,
-          'span',
-          'tp-muted',
-          `${done}/${finite.length} · ${this.w.failed}: ${failed} · ${this.w[project.status]}`,
-        );
+        const chevron = el(summary, 'span', 'tp-tree-chevron');
+        chevron.setAttribute('aria-hidden', 'true');
+        setIcon(chevron, 'chevron-right');
+        const summaryLabel = el(summary, 'span', 'tp-project-summary-label');
+        el(summaryLabel, 'strong', '', project.title);
+        const status = el(summaryLabel, 'span', 'tp-goal-status');
+        status.dataset.status = project.status;
+        const statusLabel = this.w[project.status];
+        status.setAttribute('role', 'img');
+        status.setAttribute('aria-label', statusLabel);
+        setTooltip(status, statusLabel);
+        setIcon(status, statusIcons[project.status]);
+        if (failed) el(summaryLabel, 'span', 'tp-muted', `${this.w.failed}: ${failed}`);
+        if (own.length)
+          segmentedProgress(
+            summary,
+            this.w.activity,
+            own.filter((task) => task.status === 'done').length,
+            own.length,
+            'tp-goal-progress',
+          );
         const content = el(card, 'div', 'tp-project-content');
         const populate = () => {
           content.replaceChildren();
@@ -2733,12 +2519,6 @@ export class PlannerView extends ItemView {
           button(tools, this.w.add, () =>
             new TaskModal(this.plugin, undefined, { project: project.path }).open(),
           );
-          button(tools, this.w.kanban, () => {
-            this.project = project.path;
-            this.tab = 'kanban';
-            this.limits.clear();
-            this.build();
-          });
           iconButton(tools, 'pencil', this.w.editEntity, () =>
             new EntityModal(this.plugin, 'project', project).open(),
           );
@@ -2749,11 +2529,20 @@ export class PlannerView extends ItemView {
             () => new DeleteEntityModal(this.plugin, 'project', project).open(),
             'tp-delete-project',
           );
+          const editResult = () => new EntityModal(this.plugin, 'project', project, true).open();
+          if (!project.result?.trim()) button(tools, this.w.addResult, editResult);
           const minutes = own.reduce(
             (n, t) => Math.min(Number.MAX_SAFE_INTEGER, n + loggedMinutes(t)),
             0,
           );
           if (minutes) el(tools, 'small', 'tp-muted', `${minutes} ${this.w.minuteUnit}`);
+          if (project.result?.trim()) {
+            const result = el(content, 'section', 'tp-goal-result');
+            const heading = el(result, 'div', 'tp-goal-result-heading');
+            el(heading, 'h3', '', this.w.result);
+            iconButton(heading, 'pencil', this.w.editResult, editResult);
+            el(result, 'p', '', project.result);
+          }
           this.section(
             '',
             sortItems(own.map((t) => taskItem(t, day()))),
@@ -2771,7 +2560,7 @@ export class PlannerView extends ItemView {
       }
       if (sorted.length > groupLimit)
         button(
-          areaSection,
+          goals,
           `${this.w.showMore} (${sorted.length - groupLimit})`,
           () => {
             this.limits.set(groupKey, groupLimit + 30);
@@ -2780,10 +2569,6 @@ export class PlannerView extends ItemView {
           'tp-show-more',
         );
     }
-    const projectPaths = new Set(snap.projects.map((p) => p.path));
-    const inbox = tasks.filter((t) => !t.project || !projectPaths.has(t.project));
-    if (inbox.length)
-      this.section(this.w.inbox, sortItems(inbox.map((t) => taskItem(t, day()))), 'project-inbox');
     if (!this.main.childElementCount) this.empty();
   }
 }

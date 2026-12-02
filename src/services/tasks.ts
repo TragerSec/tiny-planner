@@ -1,5 +1,7 @@
 import { App, normalizePath, stringifyYaml, TFile, TFolder } from 'obsidian';
 import {
+  ChecklistStep,
+  ChecklistKind,
   FM,
   Kind,
   Occurrence,
@@ -9,17 +11,22 @@ import {
   STATUSES,
   isActive,
   normalizeStatus,
+  taskStatusForDate,
+  occurrenceChecklist,
 } from '../core/model';
 import { addDays, dateKey, day, distance, timeKey } from '../core/dates';
 import { validateRule, firstRepeatDate } from '../core/recurrence';
 import { Repository, frontmatter } from './repository';
-import { normalizeTask, safeAmount } from '../core/normalize';
+import { normalizeChecklist, normalizeTask, safeAmount } from '../core/normalize';
 export interface TaskDraft {
   title: string;
   description?: string;
   result?: string;
+  checklist?: ChecklistStep[];
+  blockers?: ChecklistStep[];
   status?: Status;
   project: string;
+  expenseArea?: string;
   scheduled: string;
   scheduledTime?: string;
   workDates?: string[];
@@ -104,23 +111,32 @@ export class TaskService {
           !['task', 'project', 'area'].includes(String(fm.type))
         )
           throw new Error('This note is no longer a supported planner note.');
-        const before = structuredClone(fm);
+        const statusBefore = fm.status;
+        const before = remember ? structuredClone(fm) : undefined;
         change(fm);
         if (
           fm.type === 'project' &&
-          fm.status !== before.status &&
+          fm.status !== statusBefore &&
           !STATUSES.includes(fm.status as Status)
         )
-          throw new Error('Invalid project status.');
+          throw new Error('Invalid goal status.');
         fm.topSchema = SCHEMA;
-        const after = structuredClone(fm);
-        const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(
-          (k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]),
-        );
-        undo = { path, before, after, keys };
+        if (before) {
+          const keys = [...new Set([...Object.keys(before), ...Object.keys(fm)])].filter(
+            (key) => JSON.stringify(before[key]) !== JSON.stringify(fm[key]),
+          );
+          if (keys.length) {
+            const values = (source: FM) =>
+              Object.fromEntries(
+                keys.filter((key) => Object.hasOwn(source, key)).map((key) => [key, source[key]]),
+              );
+            undo = { path, before: values(before), after: structuredClone(values(fm)), keys };
+          }
+        }
       });
-      if (remember && undo && 'keys' in undo && undo.keys.length) this.remember(undo);
-      await this.repo.refresh(file);
+      const undoChanged = !!(remember && undo && 'keys' in undo && undo.keys.length);
+      if (undoChanged && undo) this.remember(undo);
+      await this.repo.refresh(file, true, undoChanged);
     });
   }
   private patchTask(path: string, change: (fm: FM) => void): Promise<void> {
@@ -148,7 +164,7 @@ export class TaskService {
       root.split('/').some((x) => x.startsWith('.'))
     )
       throw new Error('Choose a normal folder inside your vault.');
-    const directory = `${root}/${type === 'task' ? 'Tasks' : type === 'project' ? 'Projects' : 'Areas'}`;
+    const directory = `${root}/${type === 'task' ? 'Tasks' : type === 'project' ? 'Goals' : 'Areas'}`;
     await this.ensureFolder(directory);
     let slug =
       Array.from(name, (char) => (char.charCodeAt(0) < 32 ? ' ' : char))
@@ -224,29 +240,94 @@ export class TaskService {
       if (error) throw new Error(error);
     }
   }
+  private writeChecklist(fm: FM, draft: TaskDraft, key: string, item?: Occurrence): void {
+    this.writeSteps(fm, draft, key, 'checklist', item);
+    this.writeSteps(fm, draft, key, 'blockers', item);
+  }
+  private writeSteps(
+    fm: FM,
+    draft: Pick<TaskDraft, 'recurrence' | ChecklistKind>,
+    key: string,
+    kind: ChecklistKind,
+    item?: Occurrence,
+  ): void {
+    if (draft[kind] === undefined) return;
+    const blockers = kind === 'blockers';
+    const definitionField = blockers ? 'topBlockers' : 'topChecklist';
+    const progressField = blockers ? 'topBlockerProgress' : 'topChecklistProgress';
+    const recurring = !!draft.recurrence;
+    const steps = normalizeChecklist(draft[kind]);
+    const definition = (list: ChecklistStep[]) =>
+      list.map(({ id, title, done }) => ({ id, title, done: !recurring && done }));
+    const desired = definition(steps);
+    const checked = (list: ChecklistStep[]) =>
+      list
+        .filter((step) => step.done)
+        .map((step) => step.id)
+        .sort();
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const previous = item ? occurrenceChecklist(item.task, item.recurring, item.key, kind) : [];
+    const modeChanged = item && item.recurring !== recurring;
+    const changeDefinition = !item || modeChanged || !same(desired, definition(previous));
+    const changeProgress =
+      recurring && key && (!item || modeChanged || !same(checked(steps), checked(previous)));
+    if (item && (changeDefinition || changeProgress)) {
+      const live = normalizeTask(item.task.path, fm);
+      const current = occurrenceChecklist(live, item.recurring, item.key, kind);
+      if (
+        !!live.recurrence !== item.recurring ||
+        (changeDefinition &&
+          !same(definition(current), definition(previous)) &&
+          !same(definition(current), desired)) ||
+        (changeProgress &&
+          !same(checked(current), checked(previous)) &&
+          !same(checked(current), checked(steps)))
+      )
+        throw new Error(
+          blockers
+            ? 'The blockers changed elsewhere. Reopen the task and try again.'
+            : 'The checklist changed elsewhere. Reopen the task and try again.',
+        );
+    }
+    if (changeDefinition) {
+      if (desired.length) fm[definitionField] = desired;
+      else delete fm[definitionField];
+    }
+    if (changeProgress) {
+      const progress = { ...(fm[progressField] as Record<string, string[]> | undefined) };
+      const done = checked(steps);
+      if (done.length) progress[key] = done;
+      else delete progress[key];
+      if (Object.keys(progress).length) fm[progressField] = progress;
+      else delete fm[progressField];
+    }
+  }
   async createTask(draft: TaskDraft): Promise<TFile> {
     this.validate(draft);
     const first = draft.recurrence ? firstRepeatDate(draft.recurrence, draft.scheduled) : '';
     if (draft.recurrence && !first)
       throw new Error('The repeat rule has no occurrence within its dates.');
-    return this.createNote('task', draft.title, {
-      status: draft.recurrence ? 'todo' : (draft.status ?? 'todo'),
+    const status = taskStatusForDate(
+      draft.status ?? 'todo',
+      Boolean(draft.scheduled || draft.due || draft.workDates?.length),
+    );
+    const fm: FM = {
+      status: draft.recurrence ? 'todo' : status,
       description: draft.description ?? '',
       ...(!draft.recurrence && draft.result !== undefined ? { result: draft.result } : {}),
-      ...(!draft.recurrence && draft.status === 'done'
+      ...(!draft.recurrence && status === 'done'
         ? { completedDate: draft.kind === 'payment' ? draft.paidOn || day() : day() }
-        : !draft.recurrence && draft.status === 'failed'
+        : !draft.recurrence && status === 'failed'
           ? { failedDate: day() }
           : {}),
-      ...(draft.recurrence &&
-      ((draft.status && draft.status !== 'todo') || draft.minutes > 0 || !!draft.result)
+      ...(draft.recurrence && (status !== 'todo' || draft.minutes > 0 || !!draft.result)
         ? {
             topOccurrences: {
               [first]: {
                 ...(draft.result !== undefined ? { result: draft.result } : {}),
-                status: draft.status ?? 'todo',
+                status,
                 minutes: Math.round(draft.minutes),
-                ...(isActive(draft.status ?? 'todo')
+                ...(isActive(status)
                   ? {}
                   : {
                       resolvedOn: draft.kind === 'payment' ? draft.paidOn || day() : day(),
@@ -259,8 +340,11 @@ export class TaskService {
             },
           }
         : {}),
-      ...(draft.recurrence && draft.status === 'done' ? { complete_instances: [first] } : {}),
+      ...(draft.recurrence && status === 'done' ? { complete_instances: [first] } : {}),
       project: draft.project ? `[[${draft.project}]]` : '',
+      ...(draft.expenseArea !== undefined
+        ? { expenseArea: draft.expenseArea ? `[[${draft.expenseArea}]]` : null }
+        : {}),
       scheduled: draft.scheduled || null,
       ...(draft.scheduledTime !== undefined ? { scheduledTime: draft.scheduledTime || null } : {}),
       ...(draft.workDates !== undefined ? { workDates: [...new Set(draft.workDates)].sort() } : {}),
@@ -273,13 +357,15 @@ export class TaskService {
       ...(draft.kind === 'payment'
         ? { amount: draft.amount ?? null, currency: draft.currency ?? 'USD' }
         : {}),
-      ...(!draft.recurrence && draft.kind === 'payment' && draft.status === 'done'
+      ...(!draft.recurrence && draft.kind === 'payment' && status === 'done'
         ? { topPayment: { amount: draft.amount ?? null, currency: draft.currency ?? 'USD' } }
         : {}),
       actualMinutes: draft.recurrence ? 0 : Math.round(draft.minutes),
       priority: draft.priority,
       dateCreated: new Date().toISOString(),
-    });
+    };
+    this.writeChecklist(fm, draft, first);
+    return this.createNote('task', draft.title, fm);
   }
   async saveSubscription(draft: SubscriptionDraft, task?: Task): Promise<void> {
     if (!draft.title.trim() || draft.title.length > 1000)
@@ -385,11 +471,19 @@ export class TaskService {
       if (String(fm.taskType ?? fm.kind).toLowerCase() === 'subscription')
         throw new Error('Use subscription settings for expense trackers.');
       this.guardPaymentKind(fm, draft);
+      this.writeChecklist(
+        fm,
+        draft,
+        draft.recurrence ? firstRepeatDate(draft.recurrence, draft.scheduled) : '',
+      );
       Object.assign(fm, {
         title: draft.title.trim(),
         ...(draft.description !== undefined ? { description: draft.description } : {}),
         ...(draft.result !== undefined ? { result: draft.result } : {}),
         project: draft.project ? `[[${draft.project}]]` : '',
+        ...(draft.expenseArea !== undefined
+          ? { expenseArea: draft.expenseArea ? `[[${draft.expenseArea}]]` : null }
+          : {}),
         scheduled: draft.scheduled || null,
         ...(draft.scheduledTime !== undefined
           ? { scheduledTime: draft.scheduledTime || null }
@@ -409,19 +503,25 @@ export class TaskService {
         actualMinutes: Math.round(draft.minutes),
         priority: draft.priority,
       });
+      fm.status = normalizeTask(path, fm).status;
     });
   }
   private writeStatus(fm: FM, item: Occurrence, status: Status): void {
     if (item.task.kind === 'subscription' || fm.taskType === 'subscription')
       throw new Error('Subscriptions have no task workflow.');
     if (!STATUSES.includes(status)) throw new Error('Invalid status.');
+    const task = normalizeTask(item.task.path, fm);
+    status = taskStatusForDate(
+      status,
+      item.recurring || Boolean(task.scheduled || task.due || task.workDates?.length),
+    );
     if (item.recurring) {
       if (!item.key || dateKey(item.key) !== item.key)
         throw new Error('No editable occurrence selected.');
       const records = { ...((fm.topOccurrences as Record<string, FM>) || {}) };
       const old = records[item.key] || {};
       // Re-applying the same status must not move historical work into today.
-      if (normalizeTask(item.task.path, fm).occurrences[item.key]?.status === status) return;
+      if (task.occurrences[item.key]?.status === status) return;
       records[item.key] = {
         ...old,
         status,
@@ -439,7 +539,7 @@ export class TaskService {
       else completed.delete(item.key);
       fm.complete_instances = [...completed].sort();
     } else {
-      if (normalizeTask(item.task.path, fm).status === status) return;
+      if (normalizeStatus(fm.status) === status) return;
       fm.status = status;
       delete fm.completedDate;
       delete fm.failedDate;
@@ -482,6 +582,10 @@ export class TaskService {
           description: task.description,
           result: task.result || '',
           project: canonicalProject(task.project),
+          expenseArea: task.expenseArea
+            ? (this.app.metadataCache.getFirstLinkpathDest(task.expenseArea, task.path)?.path ??
+              task.expenseArea)
+            : '',
           kind: task.kind,
           status: task.status,
           scheduled: task.scheduled,
@@ -499,13 +603,27 @@ export class TaskService {
           resolvedOn: task.resolvedOn,
         });
         if (JSON.stringify(editable(live)) !== JSON.stringify(editable(item.task)))
-          throw new Error('Task was changed elsewhere. Reopen it and review your draft.');
+          throw new Error('Task was changed elsewhere. Reopen it and apply your changes again.');
       }
       this.guardPaymentKind(fm, draft);
+      const recurring = !!draft.recurrence;
+      status = taskStatusForDate(
+        status,
+        Boolean(draft.scheduled || draft.due || draft.workDates?.length),
+      );
+      const key = !recurring
+        ? ''
+        : item.recurring
+          ? item.key
+          : firstRepeatDate(draft.recurrence, draft.scheduled);
+      this.writeChecklist(fm, draft, key, item);
       Object.assign(fm, {
         title: draft.title.trim(),
         ...(draft.description !== undefined ? { description: draft.description } : {}),
         project: draft.project ? `[[${draft.project}]]` : '',
+        ...(draft.expenseArea !== undefined
+          ? { expenseArea: draft.expenseArea ? `[[${draft.expenseArea}]]` : null }
+          : {}),
         scheduled: draft.scheduled || null,
         ...(draft.scheduledTime !== undefined
           ? { scheduledTime: draft.scheduledTime || null }
@@ -530,11 +648,9 @@ export class TaskService {
         priority: draft.priority,
       });
 
-      const recurring = !!draft.recurrence;
       if (recurring) {
         fm.actualMinutes = item.recurring ? Math.round(draft.minutes) : 0;
         if (!item.recurring) fm.status = 'todo';
-        const key = item.recurring ? item.key : firstRepeatDate(draft.recurrence, draft.scheduled);
         // An exhausted series can still edit its rule/title, without fabricating an occurrence.
         if (key) {
           const target = { ...item, recurring: true, key };
@@ -560,8 +676,7 @@ export class TaskService {
       } else {
         fm.actualMinutes = Math.round(minutes);
         if (draft.result !== undefined) fm.result = draft.result;
-        if (status !== item.status || item.recurring)
-          this.writeStatus(fm, { ...item, recurring: false }, status);
+        this.writeStatus(fm, { ...item, recurring: false }, status);
         if (draft.kind === 'payment' && status === 'done') {
           fm.topPayment = {
             amount: draft.amount !== undefined ? draft.amount : item.task.amount,
@@ -625,14 +740,71 @@ export class TaskService {
       fm.topCharges = records;
     });
   }
+  async updateInbox(path: string, scheduled: string, project?: string): Promise<void> {
+    if (scheduled && dateKey(scheduled) !== scheduled) throw new Error('Invalid date.');
+    await this.patchTask(path, (fm) => {
+      const task = normalizeTask(path, fm);
+      if (
+        task.kind === 'payment' ||
+        task.kind === 'subscription' ||
+        task.status !== 'backlog' ||
+        task.recurrence ||
+        task.scheduled ||
+        task.due ||
+        task.workDates?.length
+      )
+        throw new Error('This task is no longer in Inbox.');
+      if (project !== undefined) {
+        if (project && !this.repo.project(project)) throw new Error('Goal no longer exists.');
+        fm.project = project ? `[[${project}]]` : '';
+      }
+      if (scheduled) {
+        fm.scheduled = scheduled;
+        fm.status = taskStatusForDate(task.status, true);
+      }
+    });
+  }
+  private liveOccurrence(fm: FM, item: Occurrence): Task {
+    const task = normalizeTask(item.task.path, fm);
+    if (
+      task.kind !== item.task.kind ||
+      task.recurrence !== item.task.recurrence ||
+      (item.recurring &&
+        (!item.key || dateKey(item.key) !== item.key || task.skipped.includes(item.key)))
+    )
+      throw new Error('Task was changed elsewhere. Reopen it and apply your changes again.');
+    return task;
+  }
+  async setChecklistStep(
+    item: Occurrence,
+    kind: ChecklistKind,
+    id: string,
+    done: boolean,
+  ): Promise<void> {
+    await this.patchTask(item.task.path, (fm) => {
+      const task = this.liveOccurrence(fm, item);
+      const current = occurrenceChecklist(task, item.recurring, item.key, kind);
+      if (!current.some((step) => step.id === id))
+        throw new Error('Task was changed elsewhere. Reopen it and apply your changes again.');
+      const steps = current.map((step) => (step.id === id ? { ...step, done } : step));
+      this.writeSteps(fm, { recurrence: task.recurrence, [kind]: steps }, item.key, kind, {
+        ...item,
+        task,
+      });
+    });
+  }
   async status(item: Occurrence, status: Status): Promise<void> {
-    await this.patchTask(item.task.path, (fm) => this.writeStatus(fm, item, status));
+    await this.patchTask(item.task.path, (fm) => {
+      this.liveOccurrence(fm, item);
+      this.writeStatus(fm, item, status);
+    });
   }
   async minutes(item: Occurrence, value: number): Promise<void> {
     if (item.task.kind === 'subscription')
       throw new Error('Use subscription settings for expense trackers.');
     if (!Number.isFinite(value) || value < 0) throw new Error('Minutes must be zero or greater.');
     await this.patchTask(item.task.path, (fm) => {
+      this.liveOccurrence(fm, item);
       if (item.recurring) {
         const records = { ...((fm.topOccurrences as Record<string, FM>) || {}) };
         records[item.key] = {
@@ -643,32 +815,33 @@ export class TaskService {
       } else fm.actualMinutes = Math.round(value);
     });
   }
-  async budget(path: string, amount: number | null, currency: string): Promise<void> {
-    if (amount !== null && safeAmount(amount) === null) throw new Error('Invalid budget.');
-    if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Use a three-letter currency code.');
-    await this.patch(path, (fm) => {
-      if (fm.type !== 'project' && fm.type !== 'area') throw new Error('Invalid budget.');
-      fm.monthlyBudget = amount;
-      fm.budgetCurrency = currency;
-    });
-  }
-  async move(item: Occurrence, target: string): Promise<void> {
+  async move(item: Occurrence, target: string, deadline?: string): Promise<void> {
     if (item.task.kind === 'subscription')
       throw new Error('Use subscription settings for expense trackers.');
     if (!target || dateKey(target) !== target) throw new Error('Invalid date.');
+    if (deadline && dateKey(deadline) !== deadline) throw new Error('Invalid date.');
+    if (deadline && deadline < target) throw new Error('End date must not precede the start date.');
     await this.patchTask(item.task.path, (fm) => {
-      if (item.recurring) {
+      const task = this.liveOccurrence(fm, item);
+      if (deadline) {
+        if (task.recurrence || (task.workDates || []).some((date) => date > deadline))
+          throw new Error('Invalid work dates.');
+        fm.scheduled = target;
+        fm.due = deadline;
+      } else if (item.recurring) {
         const moves = { ...((fm.topMoves as Record<string, string>) || {}) };
         if (target === item.key) delete moves[item.key];
         else moves[item.key] = target;
         fm.topMoves = moves;
       } else if (item.calendarRole === 'deadline') {
-        const task = normalizeTask(item.task.path, fm);
+        if (task.due !== item.date)
+          throw new Error('Task was changed elsewhere. Reopen it and apply your changes again.');
         if ([task.scheduled, ...(task.workDates || [])].filter(Boolean).some((d) => d > target))
           throw new Error('Invalid work dates.');
         fm.due = target;
       } else if (item.calendarRole === 'work') {
-        const task = normalizeTask(item.task.path, fm);
+        if (task.scheduled !== item.date && !task.workDates?.includes(item.date))
+          throw new Error('Task was changed elsewhere. Reopen it and apply your changes again.');
         if (task.due && target > task.due) throw new Error('Invalid work dates.');
         if (item.date === task.scheduled) fm.scheduled = target;
         else
@@ -677,12 +850,14 @@ export class TaskService {
           ].sort();
       } else {
         const length =
-          item.task.scheduled && item.task.due
-            ? Math.max(0, distance(item.task.scheduled, item.task.due))
-            : 0;
+          task.scheduled && task.due ? Math.max(0, distance(task.scheduled, task.due)) : 0;
+        const due = task.due ? addDays(target, length) : '';
+        if (due && (dateKey(due) !== due || task.workDates?.some((date) => date > due)))
+          throw new Error('Invalid work dates.');
         fm.scheduled = target;
-        if (item.task.due) fm.due = addDays(target, length);
+        if (due) fm.due = due;
       }
+      if (!item.recurring) fm.status = normalizeTask(item.task.path, fm).status;
     });
   }
   async skip(item: Occurrence): Promise<void> {
@@ -690,6 +865,7 @@ export class TaskService {
       throw new Error('Use subscription settings for expense trackers.');
     if (!item.recurring) throw new Error('This is not a recurring occurrence.');
     await this.patchTask(item.task.path, (fm) => {
+      this.liveOccurrence(fm, item);
       fm.topSkipped = [
         ...new Set([...(Array.isArray(fm.topSkipped) ? fm.topSkipped.map(String) : []), item.key]),
       ];
@@ -759,7 +935,7 @@ export class TaskService {
       );
       const index = this.undoStack.indexOf(entry);
       if (index >= 0) this.undoStack.splice(index, 1);
-      this.repo.emit();
+      this.repo.emit(false);
     }
   }
 }

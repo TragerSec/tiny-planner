@@ -1,5 +1,6 @@
 import {
   Area,
+  ChecklistStep,
   FM,
   Kind,
   Project,
@@ -7,6 +8,7 @@ import {
   Resolution,
   link,
   normalizeStatus,
+  taskStatusForDate,
   safeMinutes,
   strings,
   title,
@@ -22,15 +24,44 @@ export function safeAmount(value: unknown): number | null {
 export function safeCurrency(value: unknown): string {
   return typeof value === 'string' && /^[A-Z]{3}$/.test(value) ? value : 'USD';
 }
+export function normalizeChecklist(value: unknown): ChecklistStep[] {
+  const steps: ChecklistStep[] = [];
+  const seen = new Set<string>();
+  if (!Array.isArray(value)) return steps;
+  for (const raw of value as unknown[]) {
+    if (!raw || typeof raw !== 'object') continue;
+    const step = raw as FM;
+    if (typeof step.id !== 'string' || !step.id || seen.has(step.id)) continue;
+    if (typeof step.title !== 'string' || !step.title.trim()) continue;
+    seen.add(step.id);
+    steps.push({ id: step.id, title: step.title.trim(), done: step.done === true });
+  }
+  return steps;
+}
+function normalizeChecklistProgress(value: unknown): Record<string, string[]> {
+  const progress: Record<string, string[]> = {};
+  if (!value || typeof value !== 'object') return progress;
+  for (const [key, ids] of Object.entries(value)) {
+    if (dateKey(key) === key && Array.isArray(ids))
+      progress[key] = [...new Set(ids.filter((id): id is string => typeof id === 'string'))];
+  }
+  return progress;
+}
 export function normalizeTask(path: string, fm: FM): Task {
   const paymentCancelled =
     scalarText(fm.taskType ?? fm.kind).toLowerCase() === 'payment' &&
     /^(cancelled|canceled|archived|archive)$/i.test(scalarText(fm.status));
-  const status = paymentCancelled ? 'failed' : normalizeStatus(fm.status);
+  const rawStatus = paymentCancelled ? 'failed' : normalizeStatus(fm.status);
   const kind = scalarText(fm.taskType ?? fm.kind, 'task').toLowerCase() as Kind;
   const recurrence = normalizeRule(fm.recurrence ?? fm.repeat);
   const scheduled =
     dateKey(fm.scheduled) || (recurrence && kind !== 'subscription' ? dateKey(fm.dateCreated) : '');
+  const due = dateKey(fm.due);
+  const workDates = [...new Set(strings(fm.workDates).map(dateKey).filter(Boolean))].sort();
+  const status =
+    kind === 'subscription'
+      ? rawStatus
+      : taskStatusForDate(rawStatus, Boolean(scheduled || due || workDates.length));
   const occurrences: Record<string, Resolution> = {};
   for (const k of strings(fm.complete_instances ?? fm.completeInstances)) {
     const d = dateKey(k);
@@ -42,7 +73,7 @@ export function normalizeTask(path: string, fm: FM): Task {
         const r = v as Record<string, unknown>;
         occurrences[k] = {
           ...(typeof r.result === 'string' ? { result: r.result } : {}),
-          status: normalizeStatus(r.status),
+          status: taskStatusForDate(normalizeStatus(r.status), true),
           minutes: safeMinutes(r.minutes),
           resolvedAt: r.resolvedAt ? scalarText(r.resolvedAt) : undefined,
           resolvedOn: dateKey(r.resolvedOn),
@@ -75,14 +106,23 @@ export function normalizeTask(path: string, fm: FM): Task {
     title: title(fm, path),
     description: typeof fm.description === 'string' ? fm.description : '',
     result: typeof fm.result === 'string' ? fm.result : '',
+    ...(fm.topChecklist === undefined ? {} : { checklist: normalizeChecklist(fm.topChecklist) }),
+    ...(fm.topChecklistProgress === undefined
+      ? {}
+      : { checklistProgress: normalizeChecklistProgress(fm.topChecklistProgress) }),
+    ...(fm.topBlockers === undefined ? {} : { blockers: normalizeChecklist(fm.topBlockers) }),
+    ...(fm.topBlockerProgress === undefined
+      ? {}
+      : { blockerProgress: normalizeChecklistProgress(fm.topBlockerProgress) }),
     status,
     kind: kinds.includes(kind) ? kind : 'task',
     project: link(fm.project ?? fm.projects),
+    ...(fm.expenseArea ? { expenseArea: link(fm.expenseArea) } : {}),
     scheduled,
     scheduledTime: timeKey(fm.scheduledTime),
-    workDates: [...new Set(strings(fm.workDates).map(dateKey).filter(Boolean))].sort(),
+    workDates,
     plannedMinutes: safeMinutes(fm.plannedMinutes),
-    due: dateKey(fm.due),
+    due,
     recurrence,
     seriesEnd: dateKey(fm.topSeriesEnd),
     occurrences,
@@ -123,15 +163,12 @@ export function normalizeProject(path: string, fm: FM): Project {
     area: link(fm.area),
     status: normalizeStatus(fm.status ?? 'backlog'),
     due: dateKey(fm.due),
-    monthlyBudget: safeAmount(fm.monthlyBudget),
-    budgetCurrency: safeCurrency(fm.budgetCurrency),
+    ...(typeof fm.result === 'string' && fm.result ? { result: fm.result } : {}),
   };
 }
 export function normalizeArea(path: string, fm: FM): Area {
   return {
     path,
     title: title(fm, path),
-    monthlyBudget: safeAmount(fm.monthlyBudget),
-    budgetCurrency: safeCurrency(fm.budgetCurrency),
   };
 }

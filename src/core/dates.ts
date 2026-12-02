@@ -20,15 +20,16 @@ export function utc(key: string): Date {
 export function addDays(key: string, amount: number): string {
   const d = utc(key);
   d.setUTCDate(d.getUTCDate() + amount);
-  return d.toISOString().slice(0, 10);
+  return d.toISOString().split('T')[0]!;
 }
 export function distance(a: string, b: string): number {
   return Math.round((utc(b).valueOf() - utc(a).valueOf()) / 86400000);
 }
 export function shiftMonth(key: string, amount: number): string {
-  const d = utc(key.slice(0, 7) + '-01');
+  const d = utc(key);
+  d.setUTCDate(1);
   d.setUTCMonth(d.getUTCMonth() + amount);
-  return d.toISOString().slice(0, 10);
+  return d.toISOString().split('T')[0]!;
 }
 export function monthGrid(key: string): string[] {
   const first = key.slice(0, 7) + '-01';

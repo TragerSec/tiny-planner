@@ -1,17 +1,23 @@
 import { App, parseYaml, TFile } from 'obsidian';
-import { Area, FM, Project, Snapshot, Task } from '../core/model';
+import { Area, FM, Project, SCHEMA, Snapshot, Task } from '../core/model';
 import { normalizeArea, normalizeProject, normalizeTask } from '../core/normalize';
-export function frontmatter(text: string): FM {
-  const match = text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
-  if (!match) return {};
-  const data: unknown = parseYaml(match[1]!);
+function headerOf(text: string): string {
+  return text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? '';
+}
+function parseHeader(header: string): FM {
+  if (!header) return {};
+  const data: unknown = parseYaml(header);
   return data && typeof data === 'object' && !Array.isArray(data) ? (data as FM) : {};
+}
+export function frontmatter(text: string): FM {
+  return parseHeader(headerOf(text));
 }
 export class Repository {
   loaded = false;
   private tasks = new Map<string, Task>();
   private projects = new Map<string, Project>();
   private areas = new Map<string, Area>();
+  private headers = new Map<string, string>();
   private revisions = new Map<string, symbol>();
   private listeners = new Set<() => void>();
   private cached?: Snapshot;
@@ -22,8 +28,8 @@ export class Repository {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
-  emit(): void {
-    this.cached = undefined;
+  emit(invalidate = true): void {
+    if (invalidate) this.cached = undefined;
     for (const fn of this.listeners) fn();
   }
   snapshot(): Snapshot {
@@ -60,6 +66,7 @@ export class Repository {
       tasks: [...this.tasks.values()].map((t) => ({
         ...t,
         project: resolve(t.project, t.path, projectLookup),
+        ...(t.expenseArea ? { expenseArea: resolve(t.expenseArea, t.path, areaLookup) } : {}),
       })),
       projects: projects.map((p) => ({ ...p, area: resolve(p.area, p.path, areaLookup) })),
       areas,
@@ -115,6 +122,7 @@ export class Repository {
       : [path];
     for (const key of paths) {
       if (key !== path && !key.startsWith(path + '/')) continue;
+      this.headers.delete(key);
       this.revisions.delete(key);
       this.tasks.delete(key);
       this.projects.delete(key);
@@ -122,40 +130,57 @@ export class Repository {
     }
     if (emit) this.emit();
   }
-  async refresh(file: TFile, emit = true): Promise<void> {
+  async refresh(file: TFile, emit = true, notifyUnchanged = false): Promise<void> {
     const path = file.path;
+    const isCurrentFile = () => this.app.vault.getAbstractFileByPath(path) === file;
+    if (!isCurrentFile()) return;
     // A unique in-flight token prevents stale reads without retaining path tombstones.
     const rev = Symbol();
     this.revisions.set(path, rev);
     try {
-      const text = await this.app.vault.read(file);
-      const header = text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1] || '';
+      let text: string;
+      try {
+        text = await this.app.vault.read(file);
+      } catch (error) {
+        if (this.revisions.get(path) === rev && isCurrentFile()) throw error;
+        return;
+      }
+      if (this.revisions.get(path) !== rev || !isCurrentFile()) return;
+      const header = headerOf(text);
+      const previous = this.headers.get(path);
+      if (previous === header) {
+        if (emit && notifyUnchanged) this.emit(false);
+        return;
+      }
       const had = this.tasks.has(path) || this.projects.has(path) || this.areas.has(path);
       if (!header.includes('topSchema') && !had) return;
       let fm: FM;
       try {
-        fm = frontmatter(text);
+        fm = parseHeader(header);
       } catch (error) {
-        if (this.revisions.get(path) !== rev) return;
         this.remove(path, emit);
         throw new Error(
           `Invalid planner metadata: ${path}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
 
-      if (this.revisions.get(path) !== rev) return;
+      this.headers.delete(path);
       this.cached = undefined;
       this.tasks.delete(path);
       this.projects.delete(path);
       this.areas.delete(path);
-      if (fm.topSchema !== undefined && Number(fm.topSchema) > 1) {
+      if (fm.topSchema !== undefined && Number(fm.topSchema) > SCHEMA) {
         if (emit) this.emit();
         throw new Error(`Unsupported future planner schema: ${path}`);
       }
-      if (Number(fm.topSchema) === 1) {
+      if (Number(fm.topSchema) === SCHEMA) {
         if (fm.type === 'task') this.tasks.set(path, normalizeTask(path, fm));
         if (fm.type === 'project') this.projects.set(path, normalizeProject(path, fm));
         if (fm.type === 'area') this.areas.set(path, normalizeArea(path, fm));
+        if (this.tasks.has(path) || this.projects.has(path) || this.areas.has(path)) {
+          // A regex capture can share storage with the full note. Store only the header.
+          this.headers.set(path, JSON.parse(JSON.stringify(header)) as string);
+        }
       }
       if (emit) this.emit();
     } finally {

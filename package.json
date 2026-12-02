@@ -1,15 +1,15 @@
 {
   "name": "tiny-planner",
-  "version": "1.0.6",
+  "version": "1.1.0",
   "private": true,
-  "description": "A local task, project and expense planner for Obsidian.",
+  "description": "A local task, goal and expense planner for Obsidian.",
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/test.mjs",
     "test:ui": "node scripts/test.mjs ui",
     "check": "npm run validate:release && npm run lint:obsidian && npm run typecheck && npm run build && npm test",
-    "test:browser": "node tests/ui.cjs && node tests/usability.cjs && node tests/theme-matrix.cjs && node tests/mobile.cjs && node tests/controls.cjs && node tests/calendar-surfaces.cjs && node tests/design-audit.cjs",
+    "test:browser": "node tests/workspace-browser.cjs && node tests/calendar-surfaces.cjs && node tests/design-audit.cjs",
     "format": "prettier --write \"src/**/*.ts\" \"tests/*.{ts,js,cjs}\" \"scripts/*.mjs\" styles.css \"*.json\"",
     "test:perf": "node scripts/performance.mjs",
     "package": "npm run build && node scripts/package.mjs",
@@ -17,9 +17,9 @@
     "validate:release": "node scripts/validate-release.mjs",
     "version:release": "node scripts/version.mjs",
     "screenshots": "npm run build && node tests/previews.cjs",
-    "verify:build": "node scripts/verify-build.mjs",
+    "verify:build": "node scripts/build.mjs --verify",
     "lint:obsidian": "node scripts/lint-obsidian.mjs",
-    "package:source": "npm run verify:build && node scripts/package-source.mjs"
+    "package:source": "node scripts/package-source.mjs"
   },
   "devDependencies": {
     "@types/node": "22.20.5",

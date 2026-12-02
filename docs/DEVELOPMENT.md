@@ -9,9 +9,9 @@ npm run check
 npm run package
 ```
 
-`npm run verify:build` rebuilds the source, compares it byte-for-byte with committed `main.js`, and restores the reviewed file if verification fails. Run it after building and before committing/publishing.
+`npm run verify:build` compares the local `main.js` against a fresh build without rewriting it. Run it after `npm run build` or `npm run check`. The generated bundle is a release asset.
 
-`npm run validate:release` checks manifest/package/lockfile versions, the compatibility map and optional release tag. The 1.0.6 metadata is already set. Use the version script only when preparing a later release.
+`npm run validate:release` checks manifest/package/lockfile versions, the compatibility map and optional release tag. The 1.1.0 metadata is already set. Use the version script only when preparing a later release.
 
 The production bundle externally imports only `obsidian`. Keep the guarded engine in `vendor/rrule`; do not replace its import with the unguarded npm entry. Dependency notices are included in the bundle banner. The npm package remains pinned for provenance.
 
@@ -23,7 +23,7 @@ npm run test:browser
 npm run screenshots
 ```
 
-`npm run test:browser` runs seven suites: UI, usability, theme matrix, mobile, controls, calendar surfaces and design audit. They cover pages, forms, settings, keyboard actions, responsive layouts and the compact calendar. By default it uses theme fixtures. Set `TP_OBSIDIAN_CSS` and `TP_MINIMAL_CSS` to local CSS files to run the same assertions against actual application and Minimal styles; this remains an API-emulated browser test, not a native Obsidian test. `tests/previews.cjs` captures twenty clean previews using fictional notes. It writes `docs/images/`, with 1200×800 desktop images and a 900×1600 mobile image. These are optional development outputs, excluded from distributed sources, and not proof of real Obsidian device testing.
+`npm run test:browser` runs the workspace, calendar and design suites in Chromium with mock Obsidian APIs. They cover pages, forms, settings, keyboard actions and responsive layouts. `npm run screenshots` generates optional previews using fictional notes in `docs/images/`. Test the plugin in Obsidian separately using [the manual QA checklist](OBSIDIAN-QA.md).
 
 The static server serves the local bundle and styles only. Browser checks record served SHA-256 hashes for archive comparison. Preview data stays in the browser's in-memory mock vault and is never copied into the user's vault.
 
@@ -42,7 +42,9 @@ Ordinary desktop/CI environments should use the standard commands instead.
 
 ## GitHub Actions
 
-GitHub Actions checks pushes and pull requests. The Release workflow expects a public repository, a numeric tag matching the manifest, and write permission for its generated `GITHUB_TOKEN`. It checks out public sources using Git, selects Node.js 22 through the SHA-pinned official setup-node action, and uses the runner's GitHub CLI with an explicit repository. Both workflows verify the committed bundle and run automated and browser tests before release creation. Private repository checkout is outside this workflow's scope.
+The Checks workflow runs on branch pushes, pull requests and release tags. It validates metadata, audits dependencies, verifies registry signatures, runs the Obsidian linter and exercises the production bundle in Node.js and Chromium. Use the same Node.js version locally via `.nvmrc`.
+
+The Release workflow expects a tag matching the manifest and write permission for its generated `GITHUB_TOKEN`. It calls Checks, rebuilds from the same commit, verifies the release files against the tested assets' checksums, and attests them before publication. The runner's GitHub CLI publishes the three files separately. Retries can finish drafts and verify the assets of existing published releases.
 
 Update CHANGELOG and RELEASE_NOTES before creating the next tag.
 
@@ -50,25 +52,27 @@ Update CHANGELOG and RELEASE_NOTES before creating the next tag.
 
 `npm run test:perf` generates 50,000 local fixture notes (5,000 planner tasks), exercises repository load and recurrence selectors, and measures representative DOM rendering in jsdom. Generated notes and results live in `.perf-work/`; exclude that directory from archives and version control. Measurements are optional development evidence and are not included in the release source archive. These are container/Node measurements, not real Obsidian/device benchmarks.
 
+`npm run test:perf -- dom` measures calendar renders with 100, 500 and 5,000 entries on one date and reports the number of rendered nodes.
+
 ## Official Obsidian lint
 
-`npm run lint:obsidian` runs the full official `eslint-plugin-obsidianmd` recommended configuration on first-party TypeScript with zero warnings allowed. The plugin name is configured as a brand for sentence-case checking. Upstream declarations have a separate no-explicit-any check and exact provenance tests. The tools have their own pinned lockfile and are installed with `npm ci --prefix tools/obsidian-lint --ignore-scripts`; both workflows install and audit them before `check`. Their pinned moment override removes the known advisory in the lint toolchain.
+`npm run lint:obsidian` runs the full official `eslint-plugin-obsidianmd` recommended configuration on first-party TypeScript with zero warnings allowed. The plugin name is configured as a brand for sentence-case checking. Upstream declarations have a separate no-explicit-any check and exact provenance tests. The tools have their own pinned lockfile and are installed with `npm ci --prefix tools/obsidian-lint --ignore-scripts`; the shared Checks workflow installs and audits them before `check`. Their pinned moment override removes the known advisory in the lint toolchain.
 
 Three narrow CSS `!important` declarations are intentional: normal specificity cannot override a theme declaring the same properties important. Browser tests exercise that case. All column gaps use the Grid/Flex `gap` shorthand, and expanded card state uses `.tp-card-expanded`, without `:has`.
 
 
 ### Usability preview checks and packaging
 
-`npm run test:browser` also runs `tests/usability.cjs`: progressive forms, Contact, retained drafts, work-day editing, the visual recurrence editor, filters and restored views across dark/light and 1440/390/320 px.
+The design audit captures calendar, task and goal screenshots at 320 and 1440 px in both themes and languages. To compare builds on the same Chromium version and with the same fonts, run `node tests/design-audit.cjs` with `TP_VISUAL_OUTPUT` pointing to a reference directory. The first run can use `TP_VISUAL_BUILD_DIR` to serve an earlier bundle and stylesheet. Run again against the current build with `TP_VISUAL_BASELINE` pointing to the reference directory and a separate output path.
 
-`npm run package:source` verifies the current main.js and creates `dist/Tiny-Planner-calendar-preview-source.zip`. The dependency-free packer uses explicit source roots/extensions, automatically includes new source/test modules, rejects source symlinks, fixes ZIP metadata and includes per-file checksums. It excludes node_modules, logs, personal vaults and generated screenshots.
+`npm run package:source` creates `dist/Tiny-Planner-source.zip`. Run `npm run package` for a local install bundle. The dependency-free packer uses explicit source roots/extensions, automatically includes new source/test modules, rejects source symlinks, fixes ZIP metadata and includes per-file checksums. It excludes the generated bundle, node_modules, logs, personal vaults and generated screenshots.
 
 The container runner accepts ui, usability, theme-matrix and mobile suites individually. It requires an existing Chromium executable; the compatibility adapter is test-only. Native Obsidian/device QA remains a manual check in docs/OBSIDIAN-QA.md.
 
 
 ## Design review regression suite
 
-`node tests/design-audit.cjs` checks nine pages, twelve form variants and settings in RU/EN, light/dark, 320/1440 px and 115% UI scale. It tests horizontal overflow, clipped controls, accessible names and long-result/footer overlap. `tests/controls.cjs` additionally compares normal and continuation card heights by actual rendered title lines, including inline markers.
+`node tests/design-audit.cjs` checks pages, sixteen form variants and settings in RU/EN and in the light and dark themes. It checks 320, 600, 1100 and 1440 px at 115% UI scale. It tests horizontal overflow, clipped controls, accessible names, long results near modal footers, payment-row alignment and checklist controls under simulated theme overrides.
 
 Run `node scripts/performance.mjs search` for the focused search benchmark: 1,000 tasks, 100 historical results each and 20 successive queries, five samples. The default performance command still includes the larger vault benchmark.
 

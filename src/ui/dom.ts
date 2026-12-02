@@ -21,19 +21,6 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 ): HTMLElementTagNameMap[K] {
   return parent.createEl(tag, { cls, text });
 }
-/** Keep contextual dates within their heading instead of separate content rows. */
-export function datedHeading(
-  parent: HTMLElement,
-  title: string,
-  range: string,
-  cls = '',
-  titleClass = '',
-): HTMLElement {
-  const heading = el(parent, 'div', 'tp-stats-heading tp-dated-heading' + (cls ? ' ' + cls : ''));
-  el(heading, 'h2', titleClass, title);
-  el(heading, 'span', 'tp-muted tp-period-range', range);
-  return heading;
-}
 export function button(
   parent: HTMLElement,
   text: string,
@@ -58,6 +45,52 @@ export function iconButton(
   b.title = label;
   b.setAttribute('aria-label', label);
   return b;
+}
+export function segmentedProgress(
+  parent: HTMLElement,
+  label: string,
+  value: number,
+  total: number,
+  className = '',
+): HTMLSpanElement {
+  const meter = el(parent, 'span', `tp-segmented-progress ${className}`.trim());
+  meter.setAttribute('role', 'progressbar');
+  meter.setAttribute('aria-label', label);
+  meter.setAttribute('aria-valuemin', '0');
+  updateSegmentedProgress(meter, value, total);
+  return meter;
+}
+
+export function checklistCheckbox(label: HTMLLabelElement, checked: boolean): HTMLInputElement {
+  const check = input(label, 'checkbox');
+  check.checked = checked;
+  const mark = el(label, 'span', 'tp-checklist-mark');
+  mark.setAttribute('aria-hidden', 'true');
+  setIcon(mark, 'check');
+  return check;
+}
+export function updateSegmentedProgress(
+  meter: HTMLSpanElement,
+  value: number,
+  total: number,
+): void {
+  meter.hidden = !total;
+  meter.setAttribute('aria-valuenow', String(value));
+  meter.setAttribute('aria-valuemax', String(total));
+  meter.title = `${meter.getAttribute('aria-label')} · ${value}/${total}`;
+  meter.style.setProperty('--tp-segments', String(total || 1));
+  meter.style.setProperty('--tp-fill', `${total ? (value / total) * 100 : 0}%`);
+}
+export function populateOnOpen(details: HTMLDetailsElement, populate: () => void): void {
+  if (details.open) populate();
+  else {
+    const open = () => {
+      if (!details.open) return;
+      details.removeEventListener('toggle', open);
+      populate();
+    };
+    details.addEventListener('toggle', open);
+  }
 }
 export function input(
   parent: HTMLElement,
@@ -97,13 +130,15 @@ export function dateInput(
   value: string,
   format: DateFormat = 'dmy',
   language: string = 'ru',
+  onPick?: (key: string) => void,
 ): HTMLInputElement {
   const wrapper = el(parent, 'div', 'tp-date-control');
   const i = input(wrapper, 'text', formatDate(value, format) || value);
   i.classList.add('tp-date');
   i.dataset.dateFormat = format;
   i.placeholder = format === 'iso' ? 'YYYY-MM-DD' : format === 'mdy' ? 'MM/DD/YYYY' : 'DD.MM.YYYY';
-  i.setAttribute('aria-label', i.placeholder);
+  const label = parent.matches('.tp-field') ? parent.firstElementChild?.textContent : '';
+  i.setAttribute('aria-label', label || i.placeholder);
   i.autocomplete = 'off';
   i.inputMode = 'numeric';
   i.maxLength = 10;
@@ -112,7 +147,7 @@ export function dateInput(
     const key = parseDate(i.value, format);
     if (key) i.value = formatDate(key, format);
   });
-  attachCalendar(wrapper, i, language);
+  attachCalendar(wrapper, i, language, onPick);
   return i;
 }
 export function readDate(i: HTMLInputElement): string {
@@ -158,32 +193,97 @@ export function readTime(i: HTMLInputElement): string {
   return key;
 }
 
-/** The popover owns its dismissal; no document listeners survive detached forms. */
-function attachCalendar(wrapper: HTMLElement, input: HTMLInputElement, language: string): void {
-  const w = words(language);
-  const locale = language === 'ru' ? 'ru-RU' : 'en-US';
-  const popup = el(wrapper, 'div', 'tp-picker-popup');
+function pickerPopup(wrapper: HTMLElement, input: HTMLInputElement, label: string, className = '') {
+  const popup = el(wrapper, 'div', `tp-picker-popup ${className}`.trim());
   popup.setAttribute('popover', 'auto');
   popup.setAttribute('role', 'dialog');
-  popup.setAttribute('aria-label', w.chooseDate);
+  popup.setAttribute('aria-label', label);
   popup.hidden = true;
+  const doc = wrapper.ownerDocument;
+  const win = doc.defaultView!;
+  let listeners: AbortController | undefined;
+  let detached: MutationObserver | undefined;
+  let anchor: HTMLButtonElement | undefined;
+  const place = () => {
+    if (!anchor) return;
+    const viewport = win.visualViewport;
+    const left = (viewport?.offsetLeft ?? 0) + 8;
+    const top = (viewport?.offsetTop ?? 0) + 8;
+    const right = left + (viewport?.width ?? win.innerWidth) - 16;
+    const bottom = top + (viewport?.height ?? win.innerHeight) - 16;
+    popup.style.maxWidth = `${Math.max(1, right - left)}px`;
+    popup.style.maxHeight = `${Math.max(1, bottom - top)}px`;
+    const box = anchor.getBoundingClientRect();
+    const { width, height } = popup.getBoundingClientRect();
+    const below = box.bottom + 6;
+    const above = box.top - height - 6;
+    const y = below + height > bottom && above >= top ? above : below;
+    popup.style.left = `${Math.max(left, Math.min(box.right - width, right - width))}px`;
+    popup.style.top = `${Math.max(top, Math.min(y, bottom - height))}px`;
+  };
+  const close = (restore = true) => {
+    if (popup.hidden) return;
+    popup.hidden = true;
+    if (popup.hidePopover && popup.matches(':popover-open')) popup.hidePopover();
+    anchor?.setAttribute('aria-expanded', 'false');
+    anchor = undefined;
+    listeners?.abort();
+    detached?.disconnect();
+    popup.replaceChildren();
+    if (restore && input.isConnected) input.focus({ preventScroll: true });
+  };
+  const open = (trigger: HTMLButtonElement) => {
+    anchor = trigger;
+    popup.hidden = false;
+    popup.showPopover?.();
+    trigger.setAttribute('aria-expanded', 'true');
+    place();
+    listeners = new win.AbortController();
+    const { signal } = listeners;
+    win.addEventListener('resize', place, { signal });
+    win.visualViewport?.addEventListener('resize', place, { signal });
+    win.visualViewport?.addEventListener('scroll', place, { signal });
+    doc.addEventListener('scroll', place, { capture: true, signal });
+    if (!popup.showPopover)
+      doc.addEventListener(
+        'pointerdown',
+        (event) => {
+          if (!wrapper.contains(event.target as Node)) close(false);
+        },
+        { signal },
+      );
+    detached = new win.MutationObserver(() => {
+      if (!wrapper.isConnected) close(false);
+    });
+    detached.observe(doc.body, { childList: true, subtree: true });
+  };
+  popup.addEventListener('toggle', (event) => {
+    if (event.newState === 'closed' && !popup.matches(':popover-open')) close(false);
+  });
+  popup.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  });
+  return { popup, open, close };
+}
+
+/** The popover owns its dismissal; no document listeners survive detached forms. */
+function attachCalendar(
+  wrapper: HTMLElement,
+  input: HTMLInputElement,
+  language: string,
+  onPick?: (key: string) => void,
+): void {
+  const w = words(language);
+  const locale = language === 'ru' ? 'ru-RU' : 'en-US';
+  const { popup, open, close } = pickerPopup(wrapper, input, w.chooseDate);
   let month = day().slice(0, 7) + '-01';
   let focusDay = '';
-  const close = (restore = true) => {
-    if (popup.hidePopover) {
-      try {
-        popup.hidePopover();
-      } catch {
-        /* Detached/fallback popover. */
-      }
-    }
-    popup.hidden = true;
-    popup.dataset.open = 'false';
-    trigger.setAttribute('aria-expanded', 'false');
-    if (restore) input.focus();
-  };
   const choose = (key: string) => {
-    writeDate(input, key);
+    if (onPick) onPick(key);
+    else writeDate(input, key);
     close();
   };
   const render = (focusControl = '') => {
@@ -194,14 +294,13 @@ function attachCalendar(wrapper: HTMLElement, input: HTMLInputElement, language:
       render('previous');
     });
     previous.dataset.pickerControl = 'previous';
+    const monthFormat = new Intl.DateTimeFormat(locale, { month: 'long', timeZone: 'UTC' });
     const monthSelect = select(
       header,
-      Array.from({ length: 12 }, (_, n) => [
-        String(n + 1).padStart(2, '0'),
-        new Intl.DateTimeFormat(locale, { month: 'long', timeZone: 'UTC' }).format(
-          utc(`2026-${String(n + 1).padStart(2, '0')}-01`),
-        ),
-      ]),
+      Array.from({ length: 12 }, (_, index) => {
+        const key = String(index + 1).padStart(2, '0');
+        return [key, monthFormat.format(utc(`2026-${key}-01`))];
+      }),
       month.slice(5, 7),
     );
     monthSelect.setAttribute('aria-label', w.pickerMonth);
@@ -233,45 +332,56 @@ function attachCalendar(wrapper: HTMLElement, input: HTMLInputElement, language:
     previous.disabled = !dateKey(shiftMonth(month, -1));
     next.disabled = !dateKey(shiftMonth(month, 1));
     const weekdays = el(popup, 'div', 'tp-picker-weekdays');
+    const weekdayFormat = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
     for (let n = 0; n < 7; n++)
-      el(
-        weekdays,
-        'span',
-        '',
-        new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' }).format(
-          utc(addDays('2026-10-05', n)),
-        ),
-      );
+      el(weekdays, 'span', '', weekdayFormat.format(utc(addDays('2026-10-05', n))));
     const days = el(popup, 'div', 'tp-picker-days');
-    const selected = parseDate(input.value, input.dataset.dateFormat as DateFormat);
-    const candidate = focusDay || selected || day();
+    const format = input.dataset.dateFormat as DateFormat;
+    const today = day();
+    const selected = parseDate(input.value, format);
+    const candidate = focusDay || selected || today;
     const tabbable = candidate.slice(0, 7) === month.slice(0, 7) ? candidate : month;
     for (const key of monthGrid(month)) {
       const b = button(days, String(Number(key.slice(8))), () => choose(key), 'tp-picker-day');
+      if (!dateKey(key)) {
+        b.hidden = true;
+        continue;
+      }
       b.dataset.pickerDay = key;
-      b.setAttribute('aria-label', formatDate(key, input.dataset.dateFormat as DateFormat));
+      b.setAttribute('aria-label', formatDate(key, format));
       b.setAttribute('aria-pressed', String(key === selected));
-      if (key === day()) b.setAttribute('aria-current', 'date');
+      if (key === today) b.setAttribute('aria-current', 'date');
       b.classList.toggle('tp-picker-outside', key.slice(0, 7) !== month.slice(0, 7));
       b.tabIndex = key === tabbable ? 0 : -1;
-      b.addEventListener('keydown', (e) => {
-        const delta: Record<string, number> = {
-          ArrowLeft: -1,
-          ArrowRight: 1,
-          ArrowUp: -7,
-          ArrowDown: 7,
-        };
-        if (delta[e.key] !== undefined) {
-          e.preventDefault();
-          focusDay = addDays(key, delta[e.key]!);
-          if (focusDay.slice(0, 7) !== month.slice(0, 7)) month = focusDay.slice(0, 7) + '-01';
-          render('day');
-        }
-      });
     }
+    const offsets: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      ArrowUp: -7,
+      ArrowDown: 7,
+    };
+    days.addEventListener('keydown', (event) => {
+      const offset = offsets[event.key];
+      const button = event.target as HTMLButtonElement;
+      const key = button.dataset.pickerDay;
+      if (typeof offset !== 'number' || !key) return;
+      event.preventDefault();
+      const target = addDays(key, offset);
+      if (!dateKey(target)) return;
+      focusDay = target;
+      if (focusDay.slice(0, 7) !== month.slice(0, 7)) {
+        month = focusDay.slice(0, 7) + '-01';
+        render('day');
+        return;
+      }
+      const nextDay = days.querySelector<HTMLButtonElement>(`[data-picker-day="${focusDay}"]`)!;
+      days.querySelector<HTMLElement>('[tabindex="0"]')?.setAttribute('tabindex', '-1');
+      nextDay.tabIndex = 0;
+      nextDay.focus();
+    });
     const actions = el(popup, 'div', 'tp-picker-actions');
     button(actions, w.today, () => choose(day()));
-    button(actions, w.clearDate, () => choose(''));
+    if (!onPick) button(actions, w.clearDate, () => choose(''));
     if (focusControl)
       popup
         .querySelector<HTMLElement>(
@@ -286,7 +396,7 @@ function attachCalendar(wrapper: HTMLElement, input: HTMLInputElement, language:
     'calendar',
     w.chooseDate,
     () => {
-      if (popup.dataset.open === 'true') {
+      if (!popup.hidden) {
         close();
         return;
       }
@@ -294,59 +404,19 @@ function attachCalendar(wrapper: HTMLElement, input: HTMLInputElement, language:
       month = (selected || day()).slice(0, 7) + '-01';
       focusDay = '';
       render();
-      popup.hidden = false;
-      popup.dataset.open = 'true';
-      if (popup.showPopover) popup.showPopover();
-      trigger.setAttribute('aria-expanded', 'true');
-      const box = trigger.getBoundingClientRect();
-      const viewport = wrapper.ownerDocument.defaultView!;
-      const width = popup.getBoundingClientRect().width || 280;
-      const height = popup.getBoundingClientRect().height || 290;
-      popup.style.left = `${Math.max(8, Math.min(box.right - width, viewport.innerWidth - width - 8))}px`;
-      popup.style.top = `${Math.max(8, Math.min(box.bottom + 6, viewport.innerHeight - height - 8))}px`;
+      open(trigger);
       popup.querySelector<HTMLElement>('.tp-picker-day[tabindex="0"]')?.focus();
     },
     'tp-date-picker-button',
   );
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
-  popup.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed') {
-      popup.dataset.open = 'false';
-      trigger.setAttribute('aria-expanded', 'false');
-    }
-  });
-  popup.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close();
-    }
-  });
 }
 
 /** A theme-owned 24-hour picker avoids OS-dependent AM/PM and native input styling. */
 function attachClock(wrapper: HTMLElement, input: HTMLInputElement, language: string): void {
   const w = words(language);
-  const popup = el(wrapper, 'div', 'tp-picker-popup tp-clock-popup');
-  popup.setAttribute('popover', 'auto');
-  popup.setAttribute('role', 'dialog');
-  popup.setAttribute('aria-label', w.chooseTime);
-  popup.hidden = true;
-  const close = (restore = true) => {
-    if (popup.hidePopover) {
-      try {
-        popup.hidePopover();
-      } catch {
-        /* Detached/fallback popover. */
-      }
-    }
-    popup.replaceChildren();
-    popup.hidden = true;
-    popup.dataset.open = 'false';
-    trigger.setAttribute('aria-expanded', 'false');
-    if (restore) input.focus();
-  };
+  const { popup, open, close } = pickerPopup(wrapper, input, w.chooseTime, 'tp-clock-popup');
   const apply = (value: string) => {
     input.value = value;
     input.setCustomValidity('');
@@ -358,7 +428,7 @@ function attachClock(wrapper: HTMLElement, input: HTMLInputElement, language: st
     'clock',
     w.chooseTime,
     () => {
-      if (popup.dataset.open === 'true') {
+      if (!popup.hidden) {
         close();
         return;
       }
@@ -385,37 +455,13 @@ function attachClock(wrapper: HTMLElement, input: HTMLInputElement, language: st
       const actions = el(popup, 'div', 'tp-picker-actions');
       button(actions, w.clearTime, () => apply(''));
       button(actions, w.applyTime, () => apply(`${hours.value}:${minutes.value}`), 'mod-cta');
-      popup.hidden = false;
-      popup.dataset.open = 'true';
-      if (popup.showPopover) popup.showPopover();
-      trigger.setAttribute('aria-expanded', 'true');
-      const box = trigger.getBoundingClientRect();
-      const viewport = wrapper.ownerDocument.defaultView!;
-      const size = popup.getBoundingClientRect();
-      const width = size.width || 260,
-        height = size.height || 170;
-      popup.style.left = `${Math.max(8, Math.min(box.right - width, viewport.innerWidth - width - 8))}px`;
-      popup.style.top = `${Math.max(8, Math.min(box.bottom + 6, viewport.innerHeight - height - 8))}px`;
+      open(trigger);
       hours.focus();
     },
     'tp-time-picker-button',
   );
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
-  popup.addEventListener('toggle', (e) => {
-    if (e.newState === 'closed') {
-      popup.replaceChildren();
-      popup.dataset.open = 'false';
-      trigger.setAttribute('aria-expanded', 'false');
-    }
-  });
-  popup.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      close();
-    }
-  });
 }
 
 /** Reserve both intrinsic label widths, including translated text and host font metrics. */

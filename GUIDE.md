@@ -1,20 +1,22 @@
 # Tiny Planner guide
 
-Tiny Planner keeps tasks, projects, recurring work and subscription forecasts in Markdown notes in your Obsidian vault. The working interface supports English and Russian; this file and the project documentation are in English. The built-in Guide follows the selected interface language.
+Tiny Planner keeps tasks, goals, recurring work and subscription forecasts in Markdown notes in your Obsidian vault. The working interface supports English and Russian; this file and the developer documentation are in English. The built-in Guide follows the selected interface language.
 
-## Areas, projects and tasks
+## Areas, goals and tasks
 
-An **area** is an ongoing part of life, such as Home or Work. A **project** groups actions toward an outcome. A **task** is an individual action. Tasks without a recognized project appear in Inbox. Changing a project status does not change its tasks.
+An **area** is an ongoing part of life, such as Home or Work. A **goal** groups actions toward an outcome. A **task** is an individual action. Open tasks without a date appear in Inbox. Changing a goal status does not change its tasks.
 
 ## Capture and edit
 
-The single panel button at the top of the left menu collapses or expands navigation, including in Guide. When collapsed, the same chevron moves to the page header and the content uses the full width. The navigation choice, selected section, calendar display and filters are restored on reopening; calendar dates return to the current period.
+Open **Inbox** to see all open tasks without dates, including tasks assigned to goals. Use **Add task** to capture a title, then choose **Schedule** to assign today, tomorrow or a date. Expand Deadline to set a due date at the same time. Today and Calendar prefill the date for new tasks.
 
-Type a task title in quick entry and press Enter or **+**. The date stays beside the title; **Options** reveals project, optional time and status. The sliders button opens the full form. Click a task title to edit its description, result, status, dates, recurrence, priority and spent minutes.
+Type a subtask or blocker directly in the task form. Press Enter to add another, or save the task to keep the current entry. Drag the subtask handle to reorder it, or focus the handle and press ↑ or ↓. Check off a blocker when it is resolved. The red bar tracks how many blockers remain, separately from subtask progress. In **Settings → Tiny Planner**, assign task hotkeys by focusing a shortcut field and pressing a combination with Ctrl, Alt or Meta. Add task opens from anywhere in Obsidian. Edit, complete and schedule apply to the task in keyboard focus.
 
-**Description and result** keeps the input brief separate from the outcome. Both fields accept multiline text and are saved with the task. Results remain when a task is reopened; each recurring occurrence has its own result. Unsaved results participate in draft recovery. In Month, a small underline under the date numbers marks the current Monday–Sunday week without a background fill; today retains its stronger date marker.
+A dated open task starts as To do. The task form includes the status, goal, dates, description, repeat rules and subtasks. Additional settings are collapsed on creation. Goal results are edited in the expanded goal card under **Goals**. Older task outcomes remain in their note metadata.
 
-A task can have no project or date. Today starts with today's date; Inbox starts without a date. The date picker lets you choose a day, month and year, use today or clear the field. Typed dates follow the setting: DD.MM.YYYY, MM/DD/YYYY or YYYY-MM-DD. Compact digits and ISO paste are accepted. The clock picker uses local 24-hour HH:mm; 1400 becomes 14:00. Appointment time does not send a reminder.
+- In **Inbox** use **Select tasks** to assign a date or goal to several tasks. In **Calendar** use **Weekly review** for overdue work and deadlines over the next seven days.
+- Open a progress bar on a card to check off subtasks or resolve blockers. For recurring tasks, changes apply to the selected occurrence.
+- In **Settings → Data** select **Export vault to ZIP**. The archive preserves note paths and attachments and excludes Obsidian configuration. The app opens the save picker when available and uses its download behavior otherwise.
 
 ## Statuses and Undo
 
@@ -36,95 +38,53 @@ Each occurrence has its own original date key, status, resolution date and spent
 
 Stop future repeats retains saved history. Resume does not extend a planned end date. Monthly task rules on day 31 skip months without that day. Unsupported or excessive rules display a warning and remain read-only until edited. Series-level minutes from older notes are preserved in statistics details as unallocated time; they are not guessed to belong to a completed occurrence.
 
-## Calendar and boards
+## Today and Calendar
 
-Ordinary calendar lists put **Done first, then Failed, then unfinished work**. Wide Week and Month display aligned multi-day rows before these ordinary lists. Within each group, appointment times run earliest to latest, followed by untimed work. Every calendar card is visible directly by default. Optional **Month overview** shows the first three entries per day, including project deadlines, task continuations and subscription payments; **Show more** opens that day with every entry. The setting is restored on reopening and only applies to Month. Filters apply before counting. Cards have neutral surfaces and thin status accents; today has a subtle outline and weekends a faint background. Continuation marks show their complete wrapping title and an arrow in the checkbox gutter. Titles use normal theme text color; closed status is conveyed by the strike-through and status accent.
+Today offers **List** and **Board** for the same day's tasks. Move dated tasks across To do, In progress and Closed on the board, or change their status through the card menu. Overdue tasks are in a separate collapsible section.
 
-Project deadlines appear above ordinary one-day tasks, below aligned multi-day rows in a wide calendar. Active subscription payments use a separate section. Drag work onto another date or use Reschedule. Hovering over a month arrow during a drag changes the visible month. Dragging a work-day card moves only that day, and dragging a deadline moves only the deadline.
+Calendar offers Day, Week, 2 weeks, Month and Agenda. Agenda groups work and goal deadlines by date across seven days. The date title opens the date picker. Calendar cards can be moved to another day by dragging or using their reschedule action.
 
-Boards shows one representative card per task or recurring series. For a series, it represents the earliest pending repeat, today's repeat or the next repeat. Changing status affects that occurrence. Exhausted series remain read-only until the rule is changed. Date scopes include overdue unfinished work; undated work has its own scope. Done and Failed cards use their actual resolution day, or their planned day if no resolution date was recorded. A later deadline does not keep closed work on Today. All retains the full history. Columns paginate at 12 cards.
+## Statistics and Finances
 
-## Statistics
+Work shows Completed, Failed and Time spent for the current Week, Month, Quarter or Year. Switch the chart between Tasks and Time. Daily details provides exact numbers. Work is attributed to its planned reporting day or the closure date for undated tasks.
 
-Work statistics start with the selected calendar period, its complete date range, completed/failed results and recorded time. Both history charts use lines on one axis. Overall statistics and project progress are explicitly marked All time; daily numbers, project tables and additional metrics remain collapsed. Area, project and search filters affect all figures. The existing current-week workload is available in a separate disclosure.
+Use the **Payments** tab for upcoming payments and paid expenses. Choose a goal for a purchase to inherit its area. For a purchase without a goal, you can choose an area directly. The **Subscriptions** subtab lists subscriptions and monthly costs. Open a row’s ellipsis for actions. Open **Statistics → Finances** for charts and daily values. Set the three-letter expense currency in plugin settings. Existing payments and subscriptions retain their original currency.
 
-One-off progress is Done divided by all one-off tasks, including Failed. Recurring series and recorded resolutions are counted separately. Completion and work-time charts use the task’s scheduled day, or its due day when no start date exists. A repeating task uses its occurrence day, including a saved move. An unscheduled task uses its closure date as a fallback. Closing September 29 work in October therefore keeps its reporting day on September 29; closure metadata is preserved separately. Applying an unchanged status preserves its resolution date. Reopening removes that completion and its minutes from the closed totals and period charts.
-
-Work completion and failure counts use separate lines on one shared scale. Closed minutes have a separate line chart. Every period bucket is retained, including zero-value dates, with sparse horizontal date labels. Daily figures remain available in the disclosure table.
-
-**Closed work time** for work records includes manually saved minutes on Done and Failed one-off tasks and recorded recurring occurrences. Minutes on unfinished work are preserved, but are shown under Additional metrics rather than in the main closed total. Additional metrics also shows all saved minutes and legacy series time without an occurrence. Undated closed entries count in all-time totals; they cannot be assigned to a day. Skipped occurrences, payment tasks and subscriptions are excluded from work statistics.
-
-## Expenses and financial statistics
-
-The period selector is shared by Work, Finances and Expenses → Payments while the planner view is open. The complete date range appears directly beneath the period buttons. Today’s date is beside the page actions; expense, project-cost and budget ranges are compact parts of their section headings. Week means the current Monday–Sunday week; Month, Quarter and Year include the complete current calendar month, quarter and year. Financial history shows all currencies simultaneously, each in a separate line chart with the same dates and its own monetary scale. The daily disclosure includes every currency; the currency selector applies only to project allocation. Currencies are not converted or summed. Expenses has Payments and Subscriptions sections: upcoming payments and paid expenses appear together; the subscription catalog and its monthly estimate are independent of report periods. Overdue, undated and unsuccessful payments are grouped under Payments to review. Add expense/Add subscription open the corresponding section.
-
-A subscription stores a title, amount per billing period, three-letter currency code, monthly/yearly period, optional first payment date, project and description. An empty amount is explicitly unpriced; zero means free. Cancel and resume support Undo.
-
-**First payment** anchors the calendar forecast. A monthly subscription anchored on the 1st appears on the 1st of subsequent months. Annual subscriptions appear once per year and display the full annual charge. If the anchor day is missing, the forecast uses the last day of that month and returns to the original day when possible: January 31 → February 28/29 → March 31. February 29 annual charges use February 28 in non-leap years.
-
-Only active, dated subscriptions appear in the calendar. The subscription catalog shows the next unrecorded payment on or after today; the calendar shows unrecorded billing dates throughout the displayed period, including past dates. Changing the amount or anchor updates future forecasts. Cancellation removes the forecast. Calendar amounts are expected commitments, not a ledger of paid transactions.
-
-The subscription section estimates monthly commitments: active priced subscriptions only, annual amount divided by 12, totals separate by currency. There is no currency conversion or title-based price inference. Subscription payments remain excluded from Today, Inbox, Upcoming, boards, project task progress and work statistics.
-
-The **Expenses** tab brings payment tasks and subscriptions together. **Add expense** opens a payment form with Paid selected and today's date; select To do instead to plan a future payment. Payment notes keep the ordinary task workflow, priority, project and calendar presence. There is no second copy of a payment. Areas can represent departments, and projects can represent cost centers or initiatives. Existing area, project and search filters apply to financial totals. This is a local manual tracker; it does not connect to a bank or automatically post transactions.
-
-A payment stores `amount` and `currency`. **Paid** counts as actual spending; **Not paid** does not. Reopening removes the expense from actual totals while preserving entered amounts. One-off payments store a `topPayment` snapshot and use `completedDate` as the actual payment day. Recurring payments store the amount, currency and actual resolution date in each `topOccurrences` entry. Moving or stopping a series and changing its default price preserve paid snapshots. Editing a paid repeat changes only its recorded amount, currency and payment date. To change the series default for future payments, open a pending repeat. A payment date is required when saving Paid in the form; undated legacy records are not silently assigned today's date. Type and one-off/recurring mode cannot be changed while payment snapshots exist; create a separate note instead. Skip excludes the skipped repeat from actual totals. Undo supports payment status and record edits.
-
-Subscriptions require an explicit **Record charge** action. The scheduled billing day identifies that charge; the separate payment day determines which reporting period it belongs to. Each billing key can be recorded once. You may record a past charge or an advance payment by choosing its billing date. `topCharges` stores amount, currency and payment day by original billing key. Recording removes that billing date from the calendar and upcoming forecast. Changing a subscription's price or cancelling it preserves recorded charges. **Undo payment** removes the record and restores its forecast when the subscription remains active; Undo can restore the removed record. Keep the subscription anchor unchanged when merely recording a charge.
-
-**Statistics → Work** excludes payments and subscriptions from task progress and time. **Statistics → Finances** shows spent/planned totals, spending over time, exact daily sums and a project breakdown. Paid expenses, editable payment plans, subscription management and Undo payment belong to **Expenses**; statistics provides a link to that ledger and does not repeat its transaction lists. **Week / Month / Quarter / Year** select the current calendar period in the local date: Monday–Sunday, the first–last day of the current month, the current three-month quarter, or January 1–December 31. The full range is displayed and includes future dates within that period; there is no rolling window from today. Leap years include February 29. Charts fit the pane without horizontal scrolling: weeks and months show every day, quarters group days into weeks, and years group them into calendar months. Line charts retain the whole period on one axis, with fewer visible date labels in narrow panes and all data points accessible by keyboard. Exact daily values, including zero days, remain in the expandable detail table. Switching periods preserves your scroll position. Expenses uses the same period selector, with paid history and a separate dated payment plan; overdue and undated payments appear separately. The subscription catalog and its monthly estimate are independent of that period. Currencies are kept separate: every currency has its own financial chart, and the currency selector applies to the project breakdown. Annual subscription forecasts use the full charge, while the monthly commitment estimate uses annual price / 12. These figures are not added together.
-
-Unpriced payments are marked explicitly and excluded from amount totals; zero is a valid free payment. Actual records without a payment date cannot be assigned to a period and are flagged. Pending undated payments are flagged and remain in Expenses, without invented forecast dates. Overdue payment tasks have a separate section; the payment plan covers the complete selected calendar period. Pending payments before its start are shown separately as overdue. Payment forecasts use their scheduled start day, or the due day when no start is set. A task range overlapping the forecast window does not move an older planned payment date into that window. Failed and cancelled legacy payments are not spending. No currency conversion, revenue accounting or shared-vault access control is provided.
+Only recorded payments count as spending. A subscription's billing day identifies the charge; its payment date determines the reporting period. Recording a charge removes that billing day from the forecast. Cancellation, reopening a payment and removing a charge support Undo.
 
 ## Storage and import
 
-Defaults are Planner/Areas, Planner/Projects and Planner/Tasks. Settings change the root folder, interface language and date format. Native records use topSchema: 1. Existing bodies and unknown frontmatter fields are preserved; Obsidian may normalize YAML formatting and comments.
+Defaults are Planner/Areas, Planner/Goals and Planner/Tasks. Settings change the root folder, interface language and date format. Native records use topSchema: 1. Existing bodies and unknown frontmatter fields are preserved; Obsidian may normalize YAML formatting and comments.
 
 Optional Import old TOP notes copies Tasks/ and Projects/ into the configured folders and leaves originals intact. topLegacySource makes repeat imports idempotent. Finished legacy timers become manual minutes; unfinished timers do not run. Dataview and TaskNotes are unnecessary.
 
 The plugin uses Obsidian APIs without an account, telemetry, remote code or runtime network requests. Vault synchronization is whatever you already use. The built-in Guide includes the manifest's author and version.
 
-The calendar toolbar includes **Hide completed** / **Show completed**. It only filters completed task occurrences in the calendar, retains failed tasks and subscription forecasts, and never changes notes or spending totals. The choice is restored on reopening. **Hide recurring** / **Show recurring** hides all task cards belonging to recurrence series in Day, Week and Month, independently of the completed filter. The choice is restored on reopening. Planned workload and subscription forecasts remain visible; other tabs and note data are unchanged.
+The calendar toolbar includes **Hide completed** / **Show completed**. It only filters completed task occurrences in the calendar, retains failed tasks, and never changes notes or spending totals. The choice is restored on reopening. **Hide recurring** / **Show recurring** hides all task cards belonging to recurrence series in Day, Week and Month, independently of the completed filter. The choice is restored on reopening. Other tabs and note data are unchanged.
 
 Period behavior, chart grouping, financial accounting rules and subscription estimate explanations are documented in the English/Russian built-in guide rather than shown as long explanatory paragraphs on the work or expense dashboards.
 
-Project dropdowns in task and subscription forms, quick entry and filters sort alphabetically by the visible area/project label, with a stable path tie-breaker. Calendar visibility, subscription cancellation/resumption and series stop/resume controls reserve both state labels’ widths, so pressing them does not resize their buttons.
+Goal dropdowns in task and subscription forms, filters sort alphabetically by the visible area/goal label, with a stable path tie-breaker. Calendar visibility, subscription cancellation/resumption and series stop/resume controls reserve both state labels’ widths, so pressing them does not resize their buttons.
 
-By default the calendar renders every selected work day, separate deadline, project deadline and subscription charge directly. Optional Month overview shows three entries with a Show more link to the complete day. Wide calendars align multi-day tasks on weekly rows; Day and narrow agendas place separate deadline cards after ordinary work and subscription charges. Full task titles always wrap without clipping; the vertical ellipsis reveals wrapping project labels; areas are shown beside projects. The completed-task toggle remains calendar-only.
+The calendar displays work days, separate deadlines and goal deadlines. A crowded day starts with up to 40 entries. **Show more** displays the remaining count and reveals the next batch on the same date. Optional Month overview shows three entries and opens the Day view. Each date stacks its cards independently. Continuation markers still link work across dates.
 
-## Work days, deadlines and workload
+## Work days and deadlines
 
-The task's main **Date** is its primary work day; **Deadline** is the separate final limit. In **Planning**, add or remove additional work days and review their share of the estimate. Dates in the note's `workDates` field remain visible in Calendar **Day / Week / Month**. Subtle continuation marks appear between the start and deadline. They open the original task, have no checkbox and do not create work sessions or additional workload. A work day identical to the deadline creates one card. Each task retains one status and one total of actual minutes. Recurring tasks use their rule instead of extra work days. Work dates after the deadline are rejected. The Today/Tomorrow shortcut changes the primary work day without replacing the deadline.
+The task's main **Date** is its primary work day; **Deadline** is the separate final limit. In **Planning**, picking a date adds the work day immediately. For typed dates, press Enter or use the add button. Dates in the note's `workDates` field remain visible in Calendar **Day / Week / Month**. Subtle continuation marks appear between the start and deadline. They open the original task, have no checkbox and do not create work sessions. A work day identical to the deadline creates one card. Each task retains one status and one total of actual minutes. Recurring tasks use their rule instead of extra work days. Work dates after the deadline are rejected. The Today/Tomorrow shortcut changes the primary work day without replacing the deadline.
 
 Dragging a work-day card moves only that day. Dragging a deadline-only card moves only the deadline. Other reschedule actions retain their existing task-range behavior. Existing notes are not migrated or rewritten: their scheduled day and due day become the visible calendar events.
 
-**Estimated time** estimates the whole task, independently of manually entered spent minutes. Its total is split evenly among unique work days with exact integer rounding: 91 minutes over three days becomes 31, 30 and 30. With no work days it belongs to the deadline. Each recurring occurrence receives the full estimate. Closed work, payment tasks and subscriptions do not enter the outstanding load. Unknown estimates are counted separately. Daily capacity is configurable, defaults to 480 minutes and may range from zero to 1440; zero means no available time. Calendar, Today and the current-week panel in work statistics use these estimates. They do not start a timer or infer time spent.
+## Time spent
 
-## Budgets
-
-Edit a project or area to set an optional **Monthly budget** and three-letter currency, or choose it through **Statistics → Finances → Budgets**. Blank removes the budget; zero is a valid configured limit. Budgets use the selected current calendar period: one monthly limit for a month, three for a quarter, twelve for a year. Weeks and partial months prorate the monthly amount by their actual calendar days, including leap days.
-
-**Spent** uses actual payment dates and saved paid snapshots. **Planned** uses outstanding payment tasks and unrecorded subscription charges inside the period. **Remaining** is limit minus spent; **After planned payments** also subtracts the forecast. Overruns are marked in red. Unpriced commitments and other currencies are explicitly flagged, with no exchange conversion.
-
-An area budget includes expenses from its linked projects. Project and area limits are independent; overlapping limits are not added into a grand budget or treated as duplicate expense records. Existing area/project/search filters narrow the spending shown. Payment entries, edits and charge recording remain in Expenses; financial statistics provides aggregates and budget comparisons without repeating the transaction ledger.
-
-Optional note fields are `workDates`, `plannedMinutes`, `monthlyBudget` and `budgetCurrency`; existing fields and unknown metadata are preserved. Capacity is stored in plugin settings.
-
-## Workload presentation and day agenda
-
-Week/month workload totals show explicitly estimated time, unique one-off tasks without estimates (recurring occurrences counted separately), and the number of overloaded days. Available time is labelled separately in Day and Today, using the daily setting. Unknown estimates display “Time not estimated” and no empty progress bar. Day view is a compact agenda capped at 880 px. It uses the same Minimal/Detailed appearance as Week and Month; title, area/project, time and four action buttons are available in the task disclosure. It retains all cards, the date-add action, completion toggle and independent calendar moves.
-
-The document icon sits beside the task title rather than among time metadata. Card estimates are formatted as **Estimate: 3 h** or **Estimate: 1 h 30 min**; the form accepts minutes. The displayed estimate remains the whole task total, while daily workload retains its existing exact distribution.
-
-Completed work cards in lists, the calendar and boards show **Plan: 3 h** and **Spent: 2 h 15 min** when the corresponding estimate and positive spent minutes exist. Unrecorded spent time is omitted, rather than shown as zero; missing estimates are omitted too. Repeats use the selected occurrence’s spent minutes. Reopening retains saved minutes and switches the estimate label back to Estimate.
+Enter actual minutes in the task editor. Cards show recorded time when it is positive. Repeats show the time recorded for that occurrence.
 
 ## Mobile and compact calendar
 
-Small panes (up to 1100 px) show Week and Month as a dated agenda, retaining all tasks, deadlines and subscription forecasts. Larger panes retain the seven-column calendar. Phone navigation wraps and forms use a single column. Only the planner page scrolls; calendar days, navigation and statistics have no internal scroll areas. Compact cards show the status checkbox, full wrapping titles and consistent icons. Titles are readable with task details off; project names appear when details are expanded. The ellipsis reveals project, time and actions inline; the area is shown beside the project from calendar cards. Subtle intermediate-day marks connect start and deadline without checkboxes or additional workload. Escape, outside click or focus leaving the disclosure closes it.
+Small panes (up to 1100 px) show Week and Month as a dated agenda, retaining work and deadlines. Larger panes retain the seven-column calendar. Phone navigation wraps and forms use a single column. Only the planner page scrolls; calendar days, navigation and statistics have no internal scroll areas. Compact cards show the status checkbox, full wrapping titles and consistent icons. Titles are readable with task details off; goal names appear when details are expanded. The ellipsis reveals goal, time and actions inline; the area is shown beside the goal from calendar cards. Subtle intermediate-day marks connect start and deadline without checkboxes. Escape, outside click or focus leaving the disclosure closes it.
 
 All choice fields use theme-owned controls. Long catalogs offer search and pages; they never introduce a nested scrollbar. Keyboard users can open a field with Enter or an arrow key, move with arrows, choose with Enter, and close with Escape.
 
-The Display icon contains independent **Completed**, **Failed** and **Recurring** checkboxes. Checked means visible. They apply across Day, Week and Month without changing notes, work estimates or subscription forecasts.
+The Display icon contains independent **Completed**, **Failed** and **Recurring** checkboxes. Checked means visible. They apply across Day, Week and Month without changing notes.
 
 Priority offers **Low / Normal / High**. High has a red outlined ! marker; Low has a white outlined downward arrow with a transparent background. Normal has no extra marker. Lists, calendar and boards show the priority.
 
@@ -132,9 +92,9 @@ Use **Expenses → Subscriptions → Edit subscription** to change subscription 
 
 Calendar work and deadline cards grow to show their complete titles, without line limits. Intermediate continuation strips also wrap the complete title and use a direction arrow; their leading text edge matches ordinary cards. In narrow panes they retain at least a 44 px tap target. The vertical ellipsis expands metadata; opening a task also shows its full name. Continuations inherit all five statuses and their colors; Done and Failed titles are struck through. Filters and Undo keep these marks synchronized.
 
-Calendar appearance: the **Task details** checkbox expands all task titles, area/project context, time and actions. Clearing it restores minimal cards. The choice stays in the open planner view across day/week/month and tab navigation. Outside clicks do not collapse details. Calendar cards are separated by 7 px on desktop and 8 px in the narrow agenda.
+**Task details** shows area, goal, deadline and recorded time where available. Open a card’s ellipsis for actions. The display choice stays active across views. Calendar cards are separated by 7 px on desktop and 8 px in the narrow agenda.
 
-Calendar polish: expanded card context and four equal action buttons align with the title after the checkbox. Project and overdue/deadline labels wrap on their own rows. Period, appearance and visibility controls use consistent button sizing, borders, selected states and keyboard focus, with symmetric responsive groups.
+Calendar polish: expanded card context and four equal action buttons align with the title after the checkbox. Goal and overdue/deadline labels wrap on their own rows. Period, appearance and visibility controls use consistent button sizing, borders, selected states and keyboard focus, with symmetric responsive groups.
 
 Calendar controls distinguish their roles: a segmented period switch and one display icon. Secondary choices use checkboxes in two separated groups; keyboard focus and touch targets remain visible.
 
@@ -146,9 +106,9 @@ Assigned task time (HH:mm) stays visible before the title in both Minimal and De
 
 ### Aligned deadline rows and calendar navigation
 
-In a wide Week or Month, tasks with a start before their deadline occupy shared rows across the week. The lowest available row is reused after its inclusive deadline; each week is packed independently to minimize empty space. There are no placeholder cards. Expanded details grow the shared row automatically and preserve alignment. Ordinary entries follow below; Day and narrow panes keep the compact agenda. A browser without CSS subgrid uses the ordinary layout.
+In wide Week, 2 weeks and Month views, occurrences of the same recurring or multi-day task share a row within the week. Tasks on different days can reuse a row. A day without shared cards starts its list directly under its date. Shared cards show up to two title lines. Hover over the title or open the task to read it in full. Day and narrow panes keep their own daily lists.
 
-Hover or keyboard focus highlights the related start, continuation and deadline. The final date carries the distinct calendar-clock icon, including a work day that coincides with its deadline. A thin bar and planned/available time show daily capacity; overload is marked red. Untimed estimates remain separate. Clicking the period title opens day/month/year navigation, validates real dates and accepts leap days. Dragging shows the destination date; dropping or cancelling removes the preview. These display controls do not change notes.
+Hover or keyboard focus highlights the related start, continuation and deadline. The final date carries the distinct calendar-clock icon, including a work day that coincides with its deadline. Clicking the period title opens day/month/year navigation, validates real dates and accepts leap days. Dragging shows the destination date; dropping or cancelling removes the preview. These display controls do not change notes.
 
 ### Display controls
 
@@ -156,13 +116,13 @@ Hover or keyboard focus highlights the related start, continuation and deadline.
 
 ### Simplified calendar controls
 
-Only Day, Week, Month and a display icon remain on the calendar control row. The icon opens five native checkboxes in two groups. **Show tasks**: Completed, Failed, Recurring (checked means visible). **Cards**: Task details, Up to 3 entries per day (Month). Their labels stay fixed. Clearing Task details restores minimal cards; the monthly limit can be toggled in every view, including Day and Week, and only limits the Month view. Escape closes settings and restores focus. The last task card has its status stripe only on the right; a transparent leading border preserves title alignment. Overdue closing cards retain the red accent. No note data or task status changes when adjusting display.
+The calendar offers Day, Week, 2 weeks and Month. The two-week view opens on the current Monday and includes the following Sunday. Use the arrows to move in 14-day steps. Open **Display** for visibility and card options. **Show in calendar** includes Completed, Failed, Recurring and Payments. Payments are off by default. Turn them on to see paid expenses on their payment date and upcoming payments on their planned date. **Cards**: Task details, Up to 3 entries per day (Month). Their labels stay fixed. Clearing Task details restores minimal cards; the monthly limit can be toggled in every view, including Day and Week, and only limits the Month view. Escape closes settings and restores focus. The last task card has its status stripe only on the right; a transparent leading border preserves title alignment. Overdue closing cards retain the red accent. No note data or task status changes when adjusting display.
 
 ### Filters and entity deletion
 
-Use **Filters** beside search to select an area or project across sections. The project chooser in quick capture assigns the new task; it does not filter the list. The filter button shows its active state and Clear resets the search and selection.
+Open the search icon in the header to find tasks or filter the current screen by area or goal. Clear resets the search and selection.
 
-Area headers and expanded project tools provide trash buttons, also available in entity edit forms. Confirmation deletes only the selected note, preserves linked tasks/projects and supports Undo. Deleting a project leaves its tasks accessible in Inbox; deleting an area retains its projects under the missing-area group. Undo reconnects their existing links.
+Area headers and expanded goal tools provide trash buttons, also available in entity edit forms. Confirmation deletes only the selected note, preserves linked tasks/goals and supports Undo. Deleting a goal leaves its tasks accessible in Inbox; deleting an area retains its goals under the missing-area group. Undo reconnects their existing links.
 
 Failing an overdue task or recurring occurrence no longer brings it into Today or the Today board. Calendar history and the All board retain it. Current-day failures remain available for reopening, while late completed work retains its completion-day history.
 
@@ -170,23 +130,23 @@ When task start and deadline share one day, the single calendar card has straigh
 
 ### Calendar reading rhythm
 
-Task markers sit beside the first title line; equal visible line counts use equal compact card heights. Empty dates and grid separators recede; today has a stronger date and accented top edge. Day headers show the date, planned time and a compact workload bar on every week. The bar uses the existing planned-load/capacity calculation and turns red when overloaded. Hover or click/tap the time for capacity and estimates; Escape, outside clicks or scrolling closes the details. Unestimated-only days show a dash. Intermediate cards keep full titles, status rails and strikethrough on transparent surfaces.
+Task icons stack below the checkbox. The checklist count stays at the end of the title area. Empty dates and grid separators recede; today has a stronger date marker and an accented top edge.
 
 
 ## Usability preview · 23 October 2026
 
-**Contact / Связаться** is a normal work task for a message or phone call, marked by a message icon. It supports dates, estimates, recurrence, priorities and task statuses.
+**Contact / Связаться** is a normal work task for a message or phone call, marked by a message icon. It supports dates, recorded time, recurrence, priorities and task statuses.
 
-The task editor initially shows title, project, type and dates. Planning, Repeat, Time tracking and Description are disclosures; saved values expand their sections automatically. Project/area budgets and subscription descriptions use disclosures too. Invalid inputs open their containing section. Active area/project/search filters appear as removable labels below quick entry. Empty sections distinguish an empty plan from no search matches.
+The task editor initially shows title, goal, type and dates. Planning, Repeat, Time tracking and Description are disclosures; saved values expand their sections automatically. Subscription descriptions use disclosures too. Invalid inputs open their containing section. Active area/goal/search filters appear as removable labels below quick entry. Empty sections distinguish an empty plan from no search matches.
 
-Closed task, project, area and subscription editors keep up to 20 recent drafts in plugin settings. Reopen the same form to resume or discard its draft. Changes to an existing note require an explicit choice before restoring an old draft. Failed saves keep the input and show an inline error; stale task forms refuse to overwrite changed task fields. Changes to unrelated note fields or body are preserved. Drafts contain your input; retain your existing data.json during plugin upgrades.
+New tasks require a title. Date and goal are visible with the title. More options opens planning, repeat, notes and the checklist together. Closing the form discards unsaved input. If saving fails, the open form keeps your input and shows the error. An editor opened before an external change will not overwrite the changed task.
 
 The selected section, calendar mode/display, board scope, expense/statistics mode, sidebar and filters restore on reopening. An old calendar date is deliberately not restored: the current day/week/month is used. Unsaved quick-entry text continues to survive navigation within the open view. The commands **Open today**, **Open calendar** and **Open inbox** can be assigned Obsidian hotkeys.
 
-For reproducible source archives run `npm run package:source` after the checks. It packages approved source roots, including newly added modules/tests, generates SHA-256 checksums and excludes dependencies, vaults, logs and private diagnostics. The source release is 1.0.6; run GitHub checks and an Obsidian preview scan on the final commit before tagging.
+For reproducible source archives run `npm run package:source` after the checks. It packages approved source roots, including newly added modules/tests, generates SHA-256 checksums and excludes dependencies, vaults, logs and private diagnostics. The source release is 1.1.0; run GitHub checks and an Obsidian preview scan on the final commit before tagging.
 
 ### Minimal reading surfaces
 
-Task names use a neutral reading color; closed tasks are muted and struck through. Checkboxes, thin status rails and overdue labels carry status colors. Projects and reports use open sections with quiet dividers. On a desktop, hover a task row or focus it with the keyboard to reveal secondary actions; touch layouts keep those actions visible. Metadata wraps naturally without a separate repeated workflow line. Earlier references to colored task names are superseded by this presentation.
+Task names use a neutral reading color; closed tasks are muted and struck through. Checkboxes, thin status rails and overdue labels carry status colors. Goals and reports use open sections with quiet dividers. On a desktop, hover a task row or focus it with the keyboard to reveal secondary actions; touch layouts keep those actions visible. Metadata wraps naturally without a separate repeated workflow line. Earlier references to colored task names are superseded by this presentation.
 
 Saturday and Sunday headings and date numbers use a subtle theme-derived text color; their cells have the same background as weekdays. In Month, the current Monday–Sunday week has a small underline under the date numbers, without a week background fill. Today retains its own marker. Closed continuation cards keep muted text even when hovered or focused.

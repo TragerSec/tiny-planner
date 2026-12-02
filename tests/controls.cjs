@@ -143,8 +143,8 @@ async function snapshot(page, name) {
               document.documentElement.style.setProperty(name, value);
           const { plugin } = window.tp;
           const titles = [
-            'Ardshinbank',
-            'Raiffeisen',
+            'Review mail',
+            'Water herbs',
             'Work',
             'Read',
             'Review the detailed launch plan',
@@ -191,7 +191,9 @@ async function snapshot(page, name) {
           'kanban',
           'manualTab',
         ]) {
-          await page.locator(`[data-tab="${tab}"]`).evaluate((node) => node.click());
+          if (tab === 'subscriptions')
+            await page.evaluate(() => window.tp.view.navigate('subscriptions'));
+          else await page.locator(`[data-tab="${tab}"]`).evaluate((node) => node.click());
           if (tab === 'projects') {
             await page
               .locator('.tp-project')
@@ -239,6 +241,18 @@ async function snapshot(page, name) {
                       parseFloat(parentStyle.paddingLeft) -
                       parseFloat(parentStyle.paddingRight),
                     clipped: title.scrollWidth > title.clientWidth + 1,
+                    iconRows: card.querySelectorAll('.tp-calendar-card-rail > :not(.tp-check)')
+                      .length,
+                    markerRows: new Set(
+                      [...title.parentElement.children]
+                        .filter((child) => child !== title)
+                        .map((child) => child.getBoundingClientRect())
+                        .filter(
+                          (rect) =>
+                            rect.height && rect.top >= title.getBoundingClientRect().bottom - 1,
+                        )
+                        .map((rect) => Math.round(rect.top)),
+                    ).size,
                   };
                 }),
               );
@@ -251,21 +265,65 @@ async function snapshot(page, name) {
             );
             const byLines = new Map();
             for (const metric of metrics) {
-              if (byLines.has(metric.lines))
+              const key = `${metric.lines}:${metric.markerRows}:${metric.iconRows}`;
+              if (byLines.has(key))
                 assert.ok(
-                  Math.abs(byLines.get(metric.lines) - metric.height) < 0.7,
+                  Math.abs(byLines.get(key) - metric.height) < 0.7,
                   JSON.stringify(metrics),
                 );
-              else byLines.set(metric.lines, metric.height);
+              else byLines.set(key, metric.height);
             }
-            assert.ok(byLines.has(1), JSON.stringify(metrics));
+            assert.ok(
+              metrics.some((metric) => metric.lines === 1),
+              JSON.stringify(metrics),
+            );
             if (width === 1440)
               assert.ok(
-                [...byLines.keys()].some((n) => n > 1),
+                metrics.some((metric) => metric.lines > 1),
                 JSON.stringify(metrics),
               );
             console.log(`CARD HEIGHTS ${mode}-${width}: ${JSON.stringify([...byLines])}`);
           }
+          const alignments = await page.locator('.tp-task:has(.tp-check)').evaluateAll((rows) =>
+            rows
+              .filter((row) => row.getClientRects().length)
+              .map((row) => {
+                const title = row.querySelector('.tp-task-heading > .tp-task-title');
+                const button = row.querySelector('.tp-check');
+                const glyph = button.querySelector('svg').getBoundingClientRect();
+                const firstLine =
+                  title.getBoundingClientRect().top +
+                  parseFloat(getComputedStyle(title).lineHeight) / 2;
+                const actions = row.querySelector(':scope > .tp-task-actions');
+                const mobileList =
+                  row.closest('.tp-mobile') &&
+                  !row.classList.contains('tp-task-compact') &&
+                  actions?.children.length;
+                const target = button.getBoundingClientRect();
+                const actionButtons = mobileList ? [...actions.children] : [];
+                return {
+                  title: title.textContent,
+                  offset: glyph.top + glyph.height / 2 - firstLine,
+                  touchLayout:
+                    !mobileList ||
+                    (target.width >= 44 &&
+                      target.height >= 44 &&
+                      actions.getBoundingClientRect().top >= title.getBoundingClientRect().bottom &&
+                      Math.abs(
+                        actions.getBoundingClientRect().left - title.getBoundingClientRect().left,
+                      ) < 1 &&
+                      actionButtons.every((button) => {
+                        const bounds = button.getBoundingClientRect();
+                        return bounds.width >= 44 && bounds.height >= 44;
+                      })),
+                };
+              }),
+          );
+          assert.deepEqual(
+            alignments.filter(({ offset, touchLayout }) => Math.abs(offset) > 2 || !touchLayout),
+            [],
+            `${tab}-${mode}-${width}: task check and action alignment`,
+          );
           const overflow = await page
             .locator('.tp-host')
             .evaluate((node) => node.scrollWidth > node.clientWidth + 1);
@@ -279,14 +337,11 @@ async function snapshot(page, name) {
         }
         await page.locator('[data-tab="today"]').evaluate((node) => node.click());
         await page.locator('.tp-header-tools > button.mod-cta').click();
-        await page.locator('[data-section=description] > summary').click();
+        await page.locator('[data-section=options] > summary').click();
         await page
           .locator('.tp-modal textarea.tp-description')
           .fill('Input: review the system and record the findings.');
-        await page
-          .locator('.tp-modal textarea.tp-result')
-          .fill('Completed: the findings are documented and shared.');
-        assert.ok(await page.locator('.tp-modal textarea.tp-result').isVisible());
+        assert.equal(await page.locator('.tp-modal textarea.tp-result').count(), 0);
         await page.screenshot({
           path: path.join(root, `.test-build/controls-form-${mode}-${width}.png`),
         });
@@ -297,7 +352,7 @@ async function snapshot(page, name) {
       fs.writeFileSync(process.env.TP_AUDIT_SNAPSHOT, JSON.stringify(snapshots, null, 2));
     assert.deepEqual(errors, []);
     console.log(
-      `PASS ${checked} page/theme/width combinations, equal card heights by visible line count, current week and result form`,
+      `PASS ${checked} page/theme/width combinations, task alignment, equal card heights by line and marker rows, current week and task form`,
     );
   } finally {
     await browser?.close();

@@ -1,12 +1,33 @@
 # Changelog
 
+## 1.1.0
+
+- Normalize calendar spacing around deadline cards and add optional payment cards. Inherit payment areas from goals and tuck subscription actions into a menu.
+
+- Keep one focus outline on checklist input and use the same square checkbox in task forms and direct checklist dialogs.
+- Weekly review, Inbox batch editing and direct checklist actions reduce task editing steps.
+- Export a vault ZIP with notes and attachments, excluding Obsidian configuration. Group settings and simplify payment section headers.
+- Align recurring and multi-day calendar cards in shared weekly rows. Keep ordinary cards compact within each day and add work dates directly from the picker.
+- Move payments and subscriptions to a dedicated financial workspace, preserving legacy records and payment history.
+- Keep out-of-period payments editable, align amounts and actions in the ledger, and report expenses by area or goal in each recorded currency.
+- Use one shared description field when editing repeating tasks.
+- Enter subtasks and blockers directly in the task form. Keep calendar context separate from card actions and simplify the payment list and page controls.
+
+- Separate unscheduled tasks into Inbox and offer list and board views for Today.
+- Add agenda and two-week calendar views, align calendar cards and streamline task scheduling with an optional deadline.
+- Add subtasks and blockers with separate segmented progress bars and independent checkmarks for each recurrence.
+- Add configurable shortcuts for creating, editing, completing and scheduling tasks.
+- Organize collapsible Goals by area, show results and progress, and prioritize goals and tasks in progress.
+- Keep financial reports under Statistics → Finances. Simplify work statistics and retain actual time tracking.
+- Follow the Obsidian accent color and simplify navigation, forms and task actions.
+
 ## 1.0.6
 
 - Shorten the README and built-in bilingual Guide; update instructions to match the final calendar appearance.
 
 - Remove weekend column/header fills; distinguish Saturday/Sunday labels and date numbers only with a restrained theme-derived text tone. Preserve today, current-week underlines and all load bars.
 
-- Complete the code and visual review documented in `docs/QUALITY_REVIEW.md`.
+- Review rendering, accessibility and performance across the planner.
 - Unify continuation and work-card title metrics and inline markers, including equal heights by actual wrapped line count; restore transparent Day surfaces.
 - Keep mobile form actions after the fields so they cannot obscure task results; retain a restrained semantic color on destructive actions.
 - Remove 247 superseded CSS declarations; share legacy and modern settings definitions instead of duplicating handlers.

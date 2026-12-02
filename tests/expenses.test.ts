@@ -26,18 +26,18 @@ test('financial totals count paid only and never treat failed or legacy cancelle
   assert.equal(expenseTotals(actualExpenses(tasks)).get('USD'), 100);
 });
 test('actual payment date differs from scheduled date; unknown dates and prices are not guessed', () => {
-  const result = financialAnalytics(
-    [
-      task({ status: 'done', completedDate: '2026-10-04' }),
-      task({ status: 'done' }),
-      task({ status: 'done', amount: null, completedDate: today }),
-    ],
-    today,
-    7,
-  );
+  const tasks = [
+    task({ status: 'done', completedDate: '2026-10-04' }),
+    task({ status: 'done' }),
+    task({ status: 'done', amount: null, completedDate: today }),
+  ];
+  const result = financialAnalytics(tasks, today, 7);
   assert.equal(result.actual.length, 1);
   assert.equal(result.actualTotals.size, 0);
-  assert.equal(result.missing.length, 2);
+  assert.equal(
+    actualExpenses(tasks).filter((entry) => !entry.date || entry.amount === null).length,
+    2,
+  );
   assert.equal(result.activity.length, 7);
   assert.equal(
     result.activity.find((d) => d.date === '2026-10-04'),

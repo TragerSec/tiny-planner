@@ -103,6 +103,55 @@ const root = path.resolve(__dirname, '..');
             status: 'todo',
             priority: 'normal',
           });
+          await plugin.service.createTask({
+            ...base,
+            title: 'Z – very long one-off task '.repeat(22),
+            scheduled: '2026-11-07',
+            due: '',
+            status: 'todo',
+          });
+          const series = await plugin.service.createTask({
+            ...base,
+            title: 'Aligned repeat',
+            scheduled: '2026-11-02',
+            due: '',
+            recurrence: 'FREQ=WEEKLY;BYDAY=MO,WE,FR',
+            status: 'todo',
+          });
+          const task = plugin.repo.snapshot().tasks.find((task) => task.path === series.path);
+          await plugin.service.status(
+            {
+              task,
+              key: '2026-11-02',
+              date: '2026-11-02',
+              recurring: true,
+            },
+            'done',
+          );
+          for (const [title, due] of [
+            ['Work A', ''],
+            ['Deadline A', '2026-11-08'],
+            ['Deadline B', '2026-11-08'],
+          ]) {
+            await plugin.service.createTask({
+              ...base,
+              title,
+              due,
+              status: 'todo',
+              scheduled: due ? '' : '2026-11-08',
+            });
+          }
+          await plugin.service.createTask({
+            ...base,
+            title: 'Calendar payment',
+            kind: 'payment',
+            scheduled: '2026-11-01',
+            due: '',
+            amount: 40,
+            currency: 'EUR',
+            status: 'done',
+            paidOn: '2026-11-01',
+          });
           view.tab = 'calendar';
           view.month = '2026-11-01';
           view.calendarFocus = '2026-11-01';
@@ -110,6 +159,10 @@ const root = path.resolve(__dirname, '..');
           view.calendarDetailed = false;
           view.rebuild();
         }, theme);
+        assert.equal(
+          await page.locator('.tp-day-load-bar,.tp-day-duration,.tp-workload-panel').count(),
+          0,
+        );
         for (const detailed of [false, true]) {
           await page.evaluate((detailed) => {
             window.tp.view.calendarDetailed = detailed;
@@ -133,6 +186,83 @@ const root = path.resolve(__dirname, '..');
             weekends = cells.filter((n) => !n.current && n.weekend),
             current = cells.filter((n) => n.current);
           assert.equal(current.length, 7);
+          const firstCards = await page.evaluate(() => {
+            const range = document.querySelector('[data-day="2026-11-02"] > .tp-calendar-lane');
+            const single = document.querySelector('[data-day="2026-11-07"] .tp-task');
+            if (!range || !single) return null;
+            return [range, single].map((entry) => ({
+              top: entry.getBoundingClientRect().top,
+              headingBottom: entry
+                .closest('.tp-day')
+                .querySelector('.tp-day-heading')
+                .getBoundingClientRect().bottom,
+            }));
+          });
+          if (width === 1440) {
+            assert.ok(firstCards, 'Both day columns have a first card');
+            assert.ok(Math.abs(firstCards[0].headingBottom - firstCards[1].headingBottom) < 1);
+            assert.ok(Math.abs(firstCards[0].top - firstCards[1].top) < 1);
+          }
+          const maxGap = await page.locator('.tp-day').evaluateAll((days) =>
+            Math.max(
+              0,
+              ...days.flatMap((day) => {
+                const container = day.querySelector('.tp-calendar-day-content') || day;
+                const entries = [
+                  ...container.querySelectorAll(
+                    ':scope > :is(.tp-task, .tp-calendar-continuation)',
+                  ),
+                ];
+                return entries
+                  .slice(1)
+                  .map(
+                    (entry, index) =>
+                      entry.getBoundingClientRect().top -
+                      entries[index].getBoundingClientRect().bottom,
+                  );
+              }),
+            ),
+          );
+          assert.ok(maxGap <= 12, `Unexpected gap between day cards: ${maxGap}px`);
+          const repeats = await page
+            .locator('.tp-day .tp-task[data-key]:not([data-key=""])')
+            .evaluateAll((rows) =>
+              rows
+                .filter(
+                  (row) =>
+                    row.closest('.tp-day').dataset.day >= '2026-11-02' &&
+                    row.closest('.tp-day').dataset.day <= '2026-11-08',
+                )
+                .map((row) => ({
+                  top: row.getBoundingClientRect().top,
+                  lane: row.classList.contains('tp-calendar-lane'),
+                  status: row.dataset.status,
+                })),
+            );
+          assert.equal(repeats.length, 3);
+          assert.ok(repeats.some((entry) => entry.status === 'done'));
+          if (width === 1440) {
+            assert.ok(
+              repeats.every((entry) => entry.lane && Math.abs(entry.top - repeats[0].top) < 1),
+            );
+            if (!detailed) {
+              const shift = await page.evaluate(() => {
+                const week = document.querySelector('[data-day="2026-11-07"]').parentElement;
+                const cards = [...week.querySelectorAll('.tp-calendar-lane')];
+                const before = cards.map((card) => card.getBoundingClientRect().top);
+                const long = [
+                  ...week.querySelectorAll('[data-day="2026-11-07"] .tp-task-title'),
+                ].find((title) => title.textContent.startsWith('Z –'));
+                long.style.maxHeight = '20px';
+                const after = cards.map((card) => card.getBoundingClientRect().top);
+                long.style.removeProperty('max-height');
+                return Math.max(...before.map((top, index) => Math.abs(top - after[index])));
+              });
+              assert.ok(shift < 1, 'A tall one-off never changes the shared row heights');
+            }
+          } else {
+            assert.ok(repeats.every((entry) => !entry.lane));
+          }
           assert.ok(
             await page
               .locator('.tp-day :is(.tp-task-compact, .tp-calendar-continuation)')
@@ -162,14 +292,12 @@ const root = path.resolve(__dirname, '..');
             new Set(cells.filter((n) => n.weekend && !n.today).map((n) => n.dateColor)).size,
             1,
           );
-          const headers = await page
-            .locator('.tp-weekday')
-            .evaluateAll((nodes) =>
-              nodes.map((n) => ({
-                background: getComputedStyle(n).backgroundColor,
-                color: getComputedStyle(n).color,
-              })),
-            );
+          const headers = await page.locator('.tp-weekday').evaluateAll((nodes) =>
+            nodes.map((n) => ({
+              background: getComputedStyle(n).backgroundColor,
+              color: getComputedStyle(n).color,
+            })),
+          );
           assert.equal(headers.length, 7);
           assert.equal(new Set(headers.map((n) => n.background)).size, 1);
           assert.equal(headers[5].color, headers[6].color);
@@ -181,7 +309,9 @@ const root = path.resolve(__dirname, '..');
               marked[0].background,
               weekend ? weekends[0].background : plain[0].background,
             );
-            assert.ok(marked.every((n) => n.shadow === 'none'));
+            assert.ok(marked.filter((n) => !n.today).every((n) => n.shadow === 'none'));
+            if (marked.some((n) => n.today))
+              assert.match(marked.find((n) => n.today).shadow, /2px .*inset/);
             assert.ok(marked.every((n) => n.today || n.marker.includes('underline')));
           }
           assert.ok(cells.filter((n) => !n.current).every((n) => n.marker === 'none'));
@@ -234,65 +364,6 @@ const root = path.resolve(__dirname, '..');
           }
           checks++;
         }
-        await page.evaluate(async () => {
-          await window.tp.plugin.service.createTask({
-            title: 'Daily estimated work',
-            scheduled: '2026-10-01',
-            due: '',
-            project: '',
-            kind: 'task',
-            recurrence: 'FREQ=DAILY',
-            minutes: 0,
-            plannedMinutes: 240,
-            priority: 'normal',
-          });
-          window.tp.view.rebuild();
-        });
-        const meters = await page
-          .locator('.tp-day-heading > .tp-day-load-bar')
-          .evaluateAll((nodes) =>
-            nodes.map((n) => ({
-              date: n.closest('.tp-day').dataset.day,
-              fill: n.style.getPropertyValue('--tp-load-fill'),
-              value: n.getAttribute('aria-valuenow'),
-              height: n.getBoundingClientRect().height,
-              width: n.getBoundingClientRect().width,
-            })),
-          );
-        assert.equal(meters.length, await page.locator('.tp-day').count());
-        assert.ok(
-          meters.every(
-            (m) => m.fill === '50%' && m.value === '240' && m.height === 2 && m.width > 0,
-          ),
-          JSON.stringify(meters),
-        );
-        assert.ok(
-          meters.some((m) => m.date < '2026-11-01') && meters.some((m) => m.date > '2026-11-07'),
-        );
-        await page.evaluate(async () => {
-          await window.tp.plugin.service.createTask({
-            title: 'Overloaded future day',
-            scheduled: '2026-11-14',
-            due: '',
-            project: '',
-            kind: 'task',
-            recurrence: '',
-            minutes: 0,
-            plannedMinutes: 600,
-            priority: 'normal',
-          });
-          window.tp.view.rebuild();
-        });
-        const overload = page.locator('[data-day="2026-11-14"] .tp-day-load-bar');
-        assert.equal(
-          await overload.evaluate((n) => n.style.getPropertyValue('--tp-load-fill')),
-          '100%',
-        );
-        assert.ok((await overload.getAttribute('class')).includes('tp-load-over'));
-        await page.screenshot({
-          path: path.join(root, `.test-build/calendar-surfaces-${theme}-${width}.png`),
-        });
-        checks++;
         for (const view of ['week', 'day']) {
           await page.evaluate((view) => {
             window.tp.view.calendarView = view;
@@ -305,6 +376,42 @@ const root = path.resolve(__dirname, '..');
           assert.ok(await mark.isVisible());
           checks++;
         }
+        for (const view of ['month', 'day']) {
+          await page.evaluate((view) => {
+            window.tp.view.calendarView = view;
+            window.tp.view.calendarFocus = '2026-11-08';
+            window.tp.view.rebuild();
+          }, view);
+          const gaps = await page
+            .locator('[data-day="2026-11-08"] .tp-task')
+            .evaluateAll((cards) =>
+              cards
+                .slice(1)
+                .map(
+                  (card, index) =>
+                    card.getBoundingClientRect().top - cards[index].getBoundingClientRect().bottom,
+                ),
+            );
+          assert.equal(gaps.length, 2);
+          assert.ok(
+            Math.abs(gaps[0] - gaps[1]) < 1,
+            `Regular cards and deadlines use the same gap: ${gaps}`,
+          );
+        }
+        await page.evaluate(() => {
+          window.tp.view.calendarFocus = '2026-11-01';
+          window.tp.view.rebuild();
+        });
+        const day = page.locator('[data-day="2026-11-01"]');
+        assert.equal(await page.locator('.tp-calendar-expense').count(), 0);
+        await page.locator('[data-calendar-display]').click();
+        await page.locator('[data-calendar-payments]').check();
+        const payment = day.locator('.tp-calendar-expense');
+        assert.match(await payment.textContent(), /Calendar payment.*40/);
+        assert.equal(await payment.locator('svg').count(), 1);
+        assert.equal(await payment.locator('[role=checkbox]').count(), 0);
+        await page.locator('[data-calendar-payments]').uncheck();
+        assert.equal(await payment.count(), 0);
         assert.equal(
           await page.locator('.tp-host').evaluate((n) => n.scrollWidth > n.clientWidth + 1),
           false,
@@ -312,7 +419,7 @@ const root = path.resolve(__dirname, '..');
       }
     assert.deepEqual(errors, []);
     console.log(
-      `PASS ${checks} calendar cases: daily load bars on every week, text-only weekends without fill, date-only week marker, muted continuations`,
+      `PASS ${checks} calendar cases: no daily capacity, text-only weekends without fill, date-only week marker, muted continuations`,
     );
   } finally {
     await browser?.close();

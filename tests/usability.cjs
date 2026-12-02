@@ -53,8 +53,26 @@ const root = path.resolve(__dirname, '..');
               document.documentElement.style.setProperty(key, value);
         }, mode);
         await openTask();
+        assert.equal(await page.locator('.tp-modal form details').count(), 1);
         assert.equal(await page.locator('.tp-modal .tp-form-section[open]').count(), 0);
+        const primaryChoices = page.locator('.tp-task-fields .tp-select-trigger');
+        assert.equal(await primaryChoices.count(), 2);
+        assert.ok(await primaryChoices.first().isVisible());
+        assert.ok(await primaryChoices.last().isVisible());
         assert.equal(await page.locator('.tp-modal textarea').first().isVisible(), false);
+        assert.equal(
+          await page.locator('.tp-modal .tp-form-grid').first().getByRole('textbox').count(),
+          1,
+        );
+        assert.ok(await page.locator('.tp-modal button[type=submit]').isVisible());
+        await page.locator('[data-section=options] > summary').click();
+        assert.ok(await page.locator('[data-section=planning] .tp-time').isVisible());
+        assert.ok(
+          await page.locator('[data-section=repeat] .tp-select-trigger').first().isVisible(),
+        );
+        assert.ok(
+          await page.locator('[data-section=checklist] .tp-checklist-composer input').isVisible(),
+        );
         await page.locator('.tp-modal form > .tp-field input').fill('Contact usability fixture');
         await page
           .locator('.tp-modal select')
@@ -70,28 +88,22 @@ const root = path.resolve(__dirname, '..');
         await page.screenshot({
           path: path.join(root, `.test-build/usability-default-${mode}-${width}.png`),
         });
-        await page.locator('[data-section=planning] > summary').click();
         await page.locator('[data-field=plannedMinutes]').fill('91');
         await page.locator('.tp-work-dates .tp-date').fill('2026-12-20');
         await page.locator('.tp-work-date-add').click();
         assert.equal(await page.locator('.tp-work-date-list .tp-filter-chip').count(), 1);
-        await page.locator('[data-section=description] > summary').click();
         await page.locator('.tp-modal textarea').first().fill('A message or a phone call.');
-        await page.locator('.tp-modal textarea.tp-result').fill('Agreed on the next steps.');
         await page.locator('.tp-modal .tp-modal-actions button').first().click();
         await openTask();
-        assert.equal(
-          await page.locator('.tp-modal textarea').first().inputValue(),
-          'A message or a phone call.',
-        );
-        assert.equal(
-          await page.locator('.tp-modal textarea.tp-result').inputValue(),
-          'Agreed on the next steps.',
-        );
-        assert.equal(await page.locator('.tp-work-date-list .tp-filter-chip').count(), 1);
-        assert.ok(await page.locator('.tp-draft-banner').isVisible());
-        assert.ok(await page.locator('[data-field=plannedMinutes]').isVisible());
-        await page.locator('[data-section=repeat] > summary').click();
+        assert.equal(await page.locator('.tp-modal textarea').first().inputValue(), '');
+        assert.equal(await page.locator('.tp-modal textarea.tp-result').count(), 0);
+        assert.equal(await page.locator('.tp-work-date-list .tp-filter-chip').count(), 0);
+        await page.locator('.tp-modal form > .tp-field input').fill('Contact usability fixture');
+        await page.locator('[data-section=options] > summary').click();
+        await page
+          .locator('.tp-modal select')
+          .filter({ has: page.locator('option[value=contact]') })
+          .selectOption('contact');
         await page
           .locator('.tp-modal select')
           .filter({ has: page.locator('option[value=builder]') })
@@ -146,7 +158,7 @@ const root = path.resolve(__dirname, '..');
         );
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         console.log(
-          `PASS progressive forms, Contact, drafts, work dates, repeat builder, filter chips and view restoration ${mode}-${width}`,
+          `PASS progressive forms, Contact, cancel, work dates, repeat builder, filter chips and view restoration ${mode}-${width}`,
         );
       }
     assert.deepEqual(errors, []);

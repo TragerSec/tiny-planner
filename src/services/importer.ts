@@ -97,10 +97,10 @@ export class LegacyImporter {
         imported.get(exact) ||
         imported.get(this.app.metadataCache.getFirstLinkpathDest(raw, entry.file.path)?.path || '');
       if (raw && !resolved)
-        result.warnings.push(`Unresolved project: ${entry.file.path} → ${raw}. Assigned to inbox.`);
+        result.warnings.push(`Unresolved goal: ${entry.file.path} → ${raw}. Assigned to inbox.`);
       if (strings(entry.fm.projects).length > 1)
         result.warnings.push(
-          `Multiple projects: ${entry.file.path}. The first is active; all original links are retained in topLegacyProjects.`,
+          `Multiple goals: ${entry.file.path}. The first is active; all original links are retained in topLegacyProjects.`,
         );
       const scheduled =
         normalized.scheduled || (normalized.recurrence ? normalized.due || day() : '');

@@ -263,7 +263,7 @@ const root = path.resolve(__dirname, '..');
       for (const [title, amount, currency, billingPeriod] of [
         ['Learning library', 10, 'EUR', 'monthly'],
         ['Cloud storage', 36, 'EUR', 'yearly'],
-        ['YouTube Premium', 14, 'USD', 'monthly'],
+        ['Video archive', 14, 'USD', 'monthly'],
       ])
         await put('Planner/Tasks/' + title + '.md', {
           type: 'task',
@@ -298,9 +298,10 @@ const root = path.resolve(__dirname, '..');
       ['subscriptions', 'subscriptions'],
       ['manualTab', 'guide'],
     ]) {
-      await page.locator('[data-tab=' + tab + ']').click();
+      await page.evaluate((tab) => window.tp.view.navigate(tab), tab);
       if (tab === 'subscriptions') await page.locator('[data-expense-mode=subscriptions]').click();
-      if (tab === 'kanban') await page.locator('[data-board-scope]').selectOption('today');
+      if (tab === 'today') await page.locator('[data-today-mode=list]').click();
+      if (tab === 'statistics') await page.locator('[data-stats-mode=business]').click();
       await page.evaluate(async () => {
         document.activeElement?.blur();
         const content = document.querySelector('.tp-content');
@@ -310,7 +311,7 @@ const root = path.resolve(__dirname, '..');
         window.scrollTo(0, 0);
       });
       assert.ok(
-        await page.locator('.tp-header').evaluate((n) => n.getBoundingClientRect().top >= 20),
+        await page.locator('.tp-header').evaluate((n) => n.getBoundingClientRect().top >= 0),
       );
       await page.mouse.move(0, 0);
       await page.screenshot({
@@ -325,7 +326,7 @@ const root = path.resolve(__dirname, '..');
       window.tp.view.rebuild();
     });
     for (const tab of ['statistics', 'calendar']) {
-      await page.locator('[data-tab=' + tab + ']').click();
+      await page.evaluate((tab) => window.tp.view.navigate(tab), tab);
       await page.locator('.tp-content').evaluate((n) => (n.scrollTop = 0));
       const expanded =
         tab === 'statistics'
@@ -533,7 +534,6 @@ const root = path.resolve(__dirname, '..');
     await page.evaluate(() => {
       window.tp.view.statsMode = 'finance';
       window.tp.view.financeState.days = 30;
-      window.tp.view.financeState.currency = 'USD';
       window.tp.view.rebuild();
     });
     await page.locator('[data-tab=statistics]').click();
@@ -541,7 +541,6 @@ const root = path.resolve(__dirname, '..');
       content:
         '.tp-host{height:auto!important;overflow:visible!important}.tp-shell{height:auto!important}.tp-content{overflow:visible!important}.tp-sidebar{max-height:none!important}',
     });
-    await capture('budgets-ru.png');
     await fullBudget.evaluate((n) => n.remove());
 
     await page.locator('[data-tab=calendar]').click();
@@ -637,12 +636,14 @@ const root = path.resolve(__dirname, '..');
     });
     await capture('line-statistics-dark.png');
     await page.locator('[data-stats-mode=finance]').click();
+    await page.locator('.tp-finance').waitFor();
     assert.equal(await page.locator('.tp-finance-currency').count(), 2);
     await capture('line-finance-dark.png');
     await page.setViewportSize({ width: 390, height: 900 });
     await capture('line-finance-mobile.png');
     await page.setViewportSize({ width: 1440, height: 1000 });
-    await page.locator('[data-finance-ledger]').click();
+    await page.locator('[data-tab=payments]').click();
+    await page.locator('[data-expense-mode=payments]').click();
     await capture('payments-dark.png');
     await expandedReview.evaluate((n) => n.remove());
 

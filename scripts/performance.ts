@@ -119,15 +119,16 @@ async function measure(fn: () => any, n = 3) {
           path: `Planner/Projects/${i}.md`,
           title: `Project ${i}`,
           area: '',
-          status: 'active',
+          status: 'todo',
           due: '',
         };
         return [p.path, p];
       }),
     );
     const plugin: any = {
-      settings: { language: 'ru', folder: 'Planner' },
+      settings: { language: 'ru', folder: 'Planner', dateFormat: 'dmy' },
       normalizeUiScale: () => 100,
+      scheduleSettings: () => {},
       repo,
       service: new TaskService(app, repo, () => 'Planner'),
       projectLabel: (p: any) => p.title,
@@ -148,6 +149,20 @@ async function measure(fn: () => any, n = 3) {
       }, 2);
       output[tab + 'DOM'] = { tasks: 5000, projects: 100, ...m };
       console.log(tab + 'DOM', JSON.stringify(m));
+    }
+    for (const count of [100, 500]) {
+      (repo as any).tasks = new Map(tasks.slice(0, count).map((t) => [t.path, t]));
+      repo.emit();
+      (view as any).tab = 'calendar';
+      const m = await measure(() => {
+        (view as any).build();
+        return {
+          rows: view.contentEl.querySelectorAll('.tp-task').length,
+          nodes: view.contentEl.querySelectorAll('*').length,
+        };
+      }, 3);
+      output['calendar' + count + 'DOM'] = m;
+      console.log('calendar' + count + 'DOM', JSON.stringify(m));
     }
     await view.onClose();
     dom.window.close();

@@ -11,33 +11,42 @@ import {
 } from 'obsidian';
 import { Repository } from './services/repository';
 import { TaskService } from './services/tasks';
+import { saveVaultBackup } from './services/backup';
+import { el } from './ui/dom';
 import { LegacyImporter } from './services/importer';
 import { PlannerView, VIEW_TYPE } from './ui/view';
 import { TaskModal, ImportModal, SubscriptionModal } from './ui/modals';
-import { DateFormat } from './core/dates';
+import { DateFormat, day } from './core/dates';
+import { safeCurrency } from './core/normalize';
 import { Project } from './core/model';
 import { words, messageText } from './ui/i18n';
-import { plannerState, formDrafts, PlannerState, FormDraft, PlannerTab } from './ui/state';
+import { plannerState, PlannerState, PlannerTab } from './ui/state';
 import { enhanceSelect } from './ui/selection';
+import {
+  shortcutKey,
+  taskShortcutActions,
+  taskShortcuts,
+  type TaskShortcuts,
+} from './ui/shortcuts';
 function themedDropdown<T extends { selectEl: HTMLSelectElement }>(dropdown: T): T {
   enhanceSelect(dropdown.selectEl);
   return dropdown;
 }
 export interface PlannerSettings {
   uiState?: PlannerState;
-  formDrafts?: Record<string, FormDraft>;
   folder: string;
   language: 'ru' | 'en';
   dateFormat: DateFormat;
-  dailyCapacityMinutes?: number;
+  expenseCurrency: string;
   uiScalePercent?: number;
+  taskShortcuts?: TaskShortcuts;
 }
 export default class TinyPlanner extends Plugin {
   settings: PlannerSettings = {
     folder: 'Planner',
     language: 'ru',
     dateFormat: 'dmy',
-    dailyCapacityMinutes: 480,
+    expenseCurrency: 'USD',
     uiScalePercent: 100,
   };
   repo!: Repository;
@@ -49,20 +58,17 @@ export default class TinyPlanner extends Plugin {
       raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
     this.settings = {
       uiState: plannerState(saved.uiState),
-      formDrafts: formDrafts(saved.formDrafts),
       folder: typeof saved.folder === 'string' ? saved.folder : 'Planner',
       language: saved.language === 'en' ? 'en' : 'ru',
-      dailyCapacityMinutes:
-        typeof saved.dailyCapacityMinutes === 'number' &&
-        Number.isFinite(saved.dailyCapacityMinutes)
-          ? Math.min(1440, Math.max(0, Math.round(saved.dailyCapacityMinutes)))
-          : 480,
+      expenseCurrency: safeCurrency(saved.expenseCurrency),
       dateFormat:
         saved.dateFormat === 'dmy' || saved.dateFormat === 'mdy' || saved.dateFormat === 'iso'
           ? saved.dateFormat
           : 'dmy',
       uiScalePercent: this.normalizeUiScale(saved.uiScalePercent),
+      taskShortcuts: taskShortcuts(saved.taskShortcuts),
     };
+    if (Object.hasOwn(saved, 'formDrafts')) this.scheduleSettings();
     this.applyAppearance();
     this.repo = new Repository(this.app);
     this.service = new TaskService(this.app, this.repo, () => this.settings.folder);
@@ -70,7 +76,9 @@ export default class TinyPlanner extends Plugin {
     this.registerView(VIEW_TYPE, (leaf) => new PlannerView(leaf, this));
     this.addRibbonIcon('calendar-check', 'Tiny Planner', () => void this.open());
     this.registerCommands();
+    this.registerTaskCreationShortcut();
     this.addSettingTab(new PlannerSettingsTab(this));
+
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
         if (file instanceof TFile && file.extension === 'md')
@@ -109,10 +117,46 @@ export default class TinyPlanner extends Plugin {
       }, 30000),
     );
   }
+  private registerTaskCreationShortcut(): void {
+    const workspace = this.app.workspace;
+    const documents = new Set<Document>();
+    const keydown = (event: KeyboardEvent) => {
+      const binding = this.settings.taskShortcuts?.add;
+      if (!binding || event.defaultPrevented || shortcutKey(event) !== binding) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest?.('.tp-settings') ||
+        (event.currentTarget as Document).querySelector('.modal-container')
+      )
+        return;
+      event.preventDefault();
+      new TaskModal(this).open();
+    };
+    const attach = (doc: Document) => {
+      if (documents.has(doc)) return;
+      documents.add(doc);
+      doc.addEventListener('keydown', keydown);
+    };
+    attach(workspace.containerEl?.ownerDocument ?? activeDocument);
+    workspace.iterateAllLeaves?.((leaf) => attach(leaf.view.containerEl.ownerDocument));
+    this.registerEvent(
+      workspace.on('window-open', (_workspaceWindow, win) => attach(win.document)),
+    );
+    this.registerEvent(
+      workspace.on('window-close', (_workspaceWindow, win) => {
+        win.document.removeEventListener('keydown', keydown);
+        documents.delete(win.document);
+      }),
+    );
+    this.register(() => {
+      for (const doc of documents) doc.removeEventListener('keydown', keydown);
+      documents.clear();
+    });
+  }
   private commandsRegistered = false;
   private stateTimer?: number;
   private saveQueue: Promise<void> = Promise.resolve();
-  /** Serialize writes so settings and drafts cannot overwrite each other. */
+  /** Serialize writes so older preferences cannot overwrite newer ones. */
   saveSettings(): Promise<void> {
     if (this.stateTimer) window.clearTimeout(this.stateTimer);
     this.stateTimer = undefined;
@@ -144,6 +188,19 @@ export default class TinyPlanner extends Plugin {
           String(this.normalizeUiScale(this.settings.uiScalePercent) / 100),
         );
   }
+  private exportingVault = false;
+  async exportVault(doc: Document): Promise<void> {
+    if (this.exportingVault) return;
+    this.exportingVault = true;
+    try {
+      if (await saveVaultBackup(this.app.vault, doc, `Tiny-Planner-vault-${day()}.zip`))
+        new Notice(words(this.settings.language).backupSaved);
+    } catch (error) {
+      this.error(error);
+    } finally {
+      this.exportingVault = false;
+    }
+  }
   registerCommands(): void {
     const w = words(this.settings.language);
     const commands = [
@@ -153,6 +210,7 @@ export default class TinyPlanner extends Plugin {
           ['today', w.openToday],
           ['calendar', w.openCalendar],
           ['inbox', w.openInbox],
+          ['manualTab', w.manualTab],
         ] as const
       ).map(([tab, name]) => ({
         id: `open-${tab}`,
@@ -160,6 +218,11 @@ export default class TinyPlanner extends Plugin {
         callback: () => void this.open(tab),
       })),
       { id: 'quick-add-task', name: w.add, callback: () => new TaskModal(this).open() },
+      {
+        id: 'export-vault',
+        name: w.backupTitle,
+        callback: () => void this.exportVault(activeDocument),
+      },
       {
         id: 'add-subscription',
         name: w.addSubscription,
@@ -179,7 +242,6 @@ export default class TinyPlanner extends Plugin {
     this.commandsRegistered = true;
   }
   error(e: unknown): void {
-    console.error('[Tiny Planner]', e);
     new Notice(messageText(e instanceof Error ? e.message : String(e), this.settings.language));
   }
   async open(tab?: PlannerTab): Promise<void> {
@@ -207,27 +269,39 @@ export default class TinyPlanner extends Plugin {
     return area ? `${area} / ${p.title}` : p.title;
   }
 }
+interface PlannerSetting {
+  name: string;
+  desc?: string;
+  render(setting: Setting): void;
+}
 class PlannerSettingsTab extends PluginSettingTab {
   constructor(readonly planner: TinyPlanner) {
     super(planner.app, planner);
   }
   /** Searchable settings for Obsidian 1.13+, while display() remains for 1.7.2–1.12. */
   getSettingDefinitions(): SettingDefinitionItem[] {
-    return this.settingDefinitions();
+    return this.settingGroups().map(({ heading, items }) => ({
+      type: 'group',
+      heading,
+      items,
+      cls: 'tp-settings-group',
+    }));
   }
-  private settingDefinitions(): {
-    name: string;
-    desc?: string;
-    render: (setting: Setting) => void;
-  }[] {
+  private settingGroups(): { heading: string; items: PlannerSetting[] }[] {
     this.containerEl.lang = this.planner.settings.language;
     this.containerEl.classList.add('tp-settings');
     const w = words(this.planner.settings.language);
+    const shortcutLabels = {
+      add: w.add,
+      edit: w.edit,
+      complete: w.shortcutComplete,
+      schedule: w.planTask,
+    };
     const refreshViews = (): void => {
       for (const leaf of this.planner.app.workspace.getLeavesOfType(VIEW_TYPE))
         if (leaf.view instanceof PlannerView) leaf.view.rebuild();
     };
-    return [
+    const general: PlannerSetting[] = [
       {
         name: w.folder,
         desc: w.folderHelp,
@@ -284,23 +358,19 @@ class PlannerSettingsTab extends PluginSettingTab {
         },
       },
       {
-        name: w.capacity,
+        name: w.expenseCurrency,
         render: (setting) => {
           setting.addText((field) => {
-            field.inputEl.type = 'number';
-            field.inputEl.min = '0';
-            field.inputEl.max = '1440';
-            field.inputEl.step = '1';
-            field.inputEl.setAttribute('aria-label', w.capacity);
-            field
-              .setValue(String(this.planner.settings.dailyCapacityMinutes ?? 480))
-              .onChange(async (value) => {
-                const n = Number(value);
-                if (!value.trim() || !Number.isFinite(n) || n < 0 || n > 1440) return;
-                this.planner.settings.dailyCapacityMinutes = Math.round(n);
-                await this.planner.saveSettings();
-                refreshViews();
-              });
+            field.inputEl.maxLength = 3;
+            field.inputEl.pattern = '[A-Za-z]{3}';
+            field.inputEl.setAttribute('aria-label', w.expenseCurrency);
+            field.setValue(this.planner.settings.expenseCurrency).onChange(async (value) => {
+              if (!/^[A-Za-z]{3}$/.test(value)) return;
+              this.planner.settings.expenseCurrency = safeCurrency(value.toUpperCase());
+              field.setValue(this.planner.settings.expenseCurrency);
+              await this.planner.saveSettings();
+              refreshViews();
+            });
           });
         },
       },
@@ -329,6 +399,24 @@ class PlannerSettingsTab extends PluginSettingTab {
           );
         },
       },
+    ];
+    const data: PlannerSetting[] = [
+      {
+        name: w.backupTitle,
+        desc: w.backupHelp,
+        render: (setting) => {
+          setting.addButton((button) =>
+            button.setButtonText('ZIP').onClick(async () => {
+              button.buttonEl.disabled = true;
+              try {
+                await this.planner.exportVault(button.buttonEl.ownerDocument);
+              } finally {
+                button.buttonEl.disabled = false;
+              }
+            }),
+          );
+        },
+      },
       {
         name: w.import,
         desc: w.importText,
@@ -339,16 +427,67 @@ class PlannerSettingsTab extends PluginSettingTab {
         },
       },
     ];
+    const shortcuts: PlannerSetting[] = taskShortcutActions.map((action) => ({
+      name: shortcutLabels[action],
+      render: (setting: Setting) => {
+        let bindingField: HTMLInputElement;
+        let clear: HTMLButtonElement;
+        const bindings = (this.planner.settings.taskShortcuts ??= {});
+        const persist = (value: string) => {
+          if (value) bindings[action] = value;
+          else delete bindings[action];
+          bindingField.value = value;
+          clear.disabled = !value;
+          void this.planner.saveSettings().catch((error) => this.planner.error(error));
+        };
+        setting.addText((field) => {
+          bindingField = field.inputEl;
+          bindingField.readOnly = true;
+          bindingField.placeholder = w.taskHotkeyUnset;
+          bindingField.classList.add('tp-hotkey-field');
+          bindingField.setAttribute('aria-label', `${w.taskHotkeys} · ${shortcutLabels[action]}`);
+          field.setValue(bindings[action] ?? '');
+          bindingField.addEventListener('keydown', (event) => {
+            const value = shortcutKey(event);
+            if (!value) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (Object.entries(bindings).some(([id, key]) => id !== action && key === value)) {
+              new Notice(w.taskHotkeyConflict);
+              return;
+            }
+            persist(value);
+          });
+        });
+        setting.addButton((button) => {
+          clear = button.buttonEl;
+          clear.classList.add('tp-shortcut-clear');
+          clear.title = w.clearShortcut;
+          clear.setAttribute('aria-label', w.clearShortcut);
+          clear.disabled = !bindings[action];
+          button.setButtonText('×').onClick(() => persist(''));
+        });
+      },
+    }));
+    return [
+      { heading: w.settingsGeneral, items: general },
+      { heading: w.taskHotkeys, items: shortcuts },
+      { heading: w.settingsData, items: data },
+    ];
   }
   display(): void {
     this.renderLegacySettings();
   }
   private renderLegacySettings(): void {
     this.containerEl.replaceChildren();
-    for (const definition of this.settingDefinitions()) {
-      const setting = new Setting(this.containerEl).setName(definition.name);
-      if (definition.desc) setting.setDesc(definition.desc);
-      definition.render(setting);
+    for (const { heading, items } of this.settingGroups()) {
+      const group = el(this.containerEl, 'section', 'tp-settings-group');
+      el(group, 'h3', 'tp-settings-heading', heading);
+      for (const definition of items) {
+        const setting = new Setting(group).setName(definition.name);
+        if (definition.desc) setting.setDesc(definition.desc);
+        definition.render(setting);
+      }
     }
   }
 }

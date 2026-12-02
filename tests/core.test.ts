@@ -260,6 +260,16 @@ test('bounded Today returns the same first rows and exact total counts as full h
     assert.equal(paged.counts.today, full.today.length);
   }
 });
+test('Today prioritizes work in progress before applying the list limit', () => {
+  const today = '2026-10-02';
+  const tasks = [
+    routine({ recurrence: '', scheduled: today, scheduledTime: '09:00', status: 'todo' }),
+    routine({ recurrence: '', scheduled: today, scheduledTime: '16:00', status: 'in-progress' }),
+  ];
+  const limits = { overdue: 1, today: 1 };
+  assert.equal(todayItems(tasks, today, limits).today[0]?.status, 'todo');
+  assert.equal(todayItems(tasks, today, limits, true).today[0]?.status, 'in-progress');
+});
 test('fast day/week generation matches rrule across interval, COUNT, UNTIL and leap dates', () => {
   for (const freq of ['DAILY', 'WEEKLY'])
     for (const interval of [1, 2, 3, 10])

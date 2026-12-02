@@ -1,32 +1,48 @@
 name: Checks
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    outputs:
+      release_digest:
+        description: SHA-256 fingerprint of the tested plugin files
+        value: ${{ jobs.check.outputs.release_digest }}
+
 permissions:
   contents: read
+
 jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      release_digest: ${{ steps.digest.outputs.value }}
     steps:
-      - name: Check out public repository with Git
-        run: |
-          set -euo pipefail
-          git init .
-          git -c credential.helper= -c core.askPass= fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-      - name: Set up Node.js 22
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
           package-manager-cache: false
+      - name: Validate release metadata
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: npm run validate:release
       - run: npm ci --ignore-scripts
       - run: npm ci --prefix tools/obsidian-lint --ignore-scripts
       - run: npm audit --audit-level=low
       - run: npm audit --prefix tools/obsidian-lint --audit-level=low
       - run: npm audit signatures
       - run: npm audit signatures --prefix tools/obsidian-lint
-      # Verify before any command that can rebuild and overwrite main.js.
-      - run: npm run verify:build
       - run: npm run check
       - run: npm run verify:build
       - run: npx --no-install playwright install --with-deps chromium
       - run: npm run test:browser
+      - name: Fingerprint the tested plugin files
+        id: digest
+        run: |
+          set -o pipefail
+          digest=$(sha256sum main.js manifest.json styles.css | sha256sum | cut -d ' ' -f1)
+          printf 'value=%s\n' "$digest" >> "$GITHUB_OUTPUT"

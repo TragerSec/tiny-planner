@@ -8,11 +8,9 @@ import './validate-release.mjs';
 const roots = new Map([
   ['src', /\.ts$/],
   ['vendor', /\.(?:js|ts|md)$|(?:^|\/)LICENSE$/],
-  ['scripts', /\.(?:mjs|ts)$/],
+  ['scripts', /\.(?:mjs|ts|sh)$/],
   ['tests', /\.(?:ts|js|cjs|c)$/],
   ['.github/workflows', /\.ya?ml$/],
-  ['docs', /\.md$/],
-  ['docs/showcase', /\.png$/],
 ]);
 const rootFiles = [
   '.github/ISSUE_TEMPLATE.md',
@@ -22,7 +20,6 @@ const rootFiles = [
   '.nvmrc',
   '.prettierignore',
   '.prettierrc.json',
-  'main.js',
   'manifest.json',
   'styles.css',
   'package.json',
@@ -37,8 +34,10 @@ const rootFiles = [
   'CHANGELOG.md',
   'RELEASE_NOTES.md',
   'SECURITY.md',
-  'UPDATE_NOTES.md',
-  'CALENDAR_UPDATE.md',
+  'docs/ARCHITECTURE.md',
+  'docs/DEVELOPMENT.md',
+  'docs/OBSIDIAN-QA.md',
+  'docs/SCHEMA.md',
   'tools/obsidian-lint/package.json',
   'tools/obsidian-lint/package-lock.json',
   'tools/obsidian-lint/eslint.config.mjs',
@@ -118,7 +117,7 @@ end.writeUInt32LE(directory.length, 12);
 end.writeUInt32LE(offset, 16);
 const archive = Buffer.concat([...locals, directory, end]);
 await mkdir('dist', { recursive: true });
-const destination = resolve('dist/Tiny-Planner-calendar-preview-source.zip');
+const destination = resolve('dist/Tiny-Planner-source.zip');
 await writeFile(destination, archive);
 await writeFile('SOURCE_SHA256SUMS.txt', checksums);
 console.log(

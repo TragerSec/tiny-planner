@@ -43,7 +43,7 @@ const counts = (): Counts => ({ open: 0, done: 0, failed: 0 });
 // Keep rendering finite even when hand-edited metadata contains enormous numbers.
 const sum = (a: number, b: number): number =>
   Math.min(Number.MAX_SAFE_INTEGER, a + (Number.isFinite(b) && b > 0 ? b : 0));
-export const isSeries = (task: Task): boolean => !!task.recurrence;
+const isSeries = (task: Task): boolean => !!task.recurrence;
 export function loggedMinutes(task: Task): number {
   if (task.kind === 'subscription' || task.kind === 'payment') return 0;
   let minutes = sum(0, task.minutes);
